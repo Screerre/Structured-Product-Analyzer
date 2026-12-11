@@ -261,13 +261,16 @@ with tab_one:
             c2[1].metric("Rendt annualise", f"{stats['ann_return_mean']*100:+.2f}%")
             c2[2].metric("Pire 5% payoff", f"{stats['p5_payoff']:.3f}")
 
-        with s2:
-            st.markdown("**Lecture des probabilites** (toutes inconditionnelles sauf indication) :")
+               with s2:
+            st.markdown("**Probabilite de rappel cumulee**")
             df = an.per_date_table(res, start_date=prod.start_date)
+            cols = [c for c in ["Echeance", "Date", "Rappel cumule"] if c in df.columns]
+            df = df[cols]
             st.dataframe(df, use_container_width=True, hide_index=True,
-                         height=min(560, 40 + 28 * len(df)))
+                         height=min(560, 40 + 35 * len(df)))
             st.download_button("CSV", df.to_csv(index=False).encode("utf-8"),
                                "probas.csv", "text/csv")
+            
         with s3:
             show_fig(mc_figure(cal, res, prod, spot))
 
