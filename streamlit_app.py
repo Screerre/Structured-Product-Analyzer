@@ -334,9 +334,6 @@ with tab_cmp:
         st.dataframe(dfc, use_container_width=True, hide_index=True)
 
         marge = mc_error(0.5, n) * 100
-        st.caption(f"Pas de gagnant unique : le plus remunerateur en esperance n'est pas le "
-                   f"mieux protege. A {n} trajectoires, un ecart de probabilite inferieur a "
-                   f"environ {marge:.1f} point n'est pas significatif.")
 
         figc, (axL, axR) = plt.subplots(1, 2, figsize=(14, 4))
         axL.hist(resA["payoff"], bins=45, alpha=0.55, color=GREEN, label=f"A - {pA.name}",
