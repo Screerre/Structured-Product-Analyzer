@@ -29,6 +29,9 @@ GREEN = "#2E6356"; GOLD = "#977B3C"; RED = "#A83838"; INK = "#15191D"; GREY = "#
 
 # Nombre de trajectoires fixe : le CGP n'a pas a le choisir
 N_SIMS = 20000
+MU_MIN = 0.0
+MU_MAX = 0.10
+MU_DEFAUT = 0.07
 
 
 # ==================================================================
@@ -58,13 +61,26 @@ def show_fig(fig):
     plt.close(fig)
 
 
-def expected_return(prefix: str):
-    """Mesure reelle uniquement : le CGP saisit juste le rendement attendu."""
-    init_state(f"{prefix}_mu", 7.0)
-    mu = st.number_input("Rendement attendu du sous-jacent (%/an)", step=0.5,
-                         format="%.2f", key=f"{prefix}_mu",
-                         help="Hypothese de rendement annuel du sous-jacent sur la duree du produit.")
-    return float(mu) / 100.0
+def expected_return(spec: dict):
+    """
+    Rendement attendu calcule automatiquement a partir de l'historique du sous-jacent
+    (rendement annualise sur la fenetre de calibration). Non modifiable.
+    Borne entre MU_MIN et MU_MAX : un historique brut est trop instable pour etre
+    projete tel quel sur la duree du produit.
+    """
+    raw = spec.get("mu_hist")
+    if raw is None:
+        st.metric("Rendement attendu du sous-jacent", f"{MU_DEFAUT*100:.1f}% /an")
+        st.caption("Historique indisponible : hypothese par defaut.")
+        return MU_DEFAUT
+    mu = min(max(float(raw), MU_MIN), MU_MAX)
+    st.metric("Rendement attendu du sous-jacent", f"{mu*100:.1f}% /an")
+    if abs(mu - raw) > 1e-9:
+        st.caption(f"Rendement historique brut : {raw*100:+.1f}% /an, "
+                   f"retenu dans la fourchette {MU_MIN*100:.0f}% a {MU_MAX*100:.0f}%.")
+    else:
+        st.caption("Rendement annualise historique du sous-jacent.")
+    return mu
 
 
 # ==================================================================
@@ -219,10 +235,10 @@ tab_one, tab_cmp, tab_corr = st.tabs(["Analyse d'un produit", "Comparer 2 produi
 # ----- ONGLET 1 -----
 with tab_one:
     n_sims = N_SIMS
-    drift = expected_return("single")
 
     prod, spec, r, spot, name = product_form("S", dict(title="Produit", vol=0.20, maturity=8.0,
                                                        coupon=0.06, stepdown=True))
+    drift = expected_return(spec)
 
     if not spec.get("ready", True):
         st.warning("Calibre d'abord le sous-jacent.")
@@ -268,23 +284,24 @@ with tab_one:
 with tab_cmp:
     st.markdown("Configure deux produits et compare-les cote a cote.")
     n_sims_c = N_SIMS
-    drift_c = expected_return("cmp")
 
     colA, colB = st.columns(2)
     with colA:
         pA, specA, rA, spA, nA = product_form("A", dict(title="Produit A", vol=0.20,
                                                         maturity=8.0, coupon=0.06, stepdown=True))
+        driftA = expected_return(specA)
     with colB:
         pB, specB, rB, spB, nB = product_form("B", dict(title="Produit B", vol=0.22,
                                                         maturity=6.0, coupon=0.05, stepdown=False))
+        driftB = expected_return(specB)
 
     if not (specA.get("ready", True) and specB.get("ready", True)):
         st.warning("Calibre les deux sous-jacents.")
     elif st.button("Comparer", type="primary", key="run_cmp"):
         with st.spinner("Simulation..."):
             # Meme graine pour A et B : l'ecart mesure vient des parametres, pas du bruit.
-            calA, resA, stA = run_product(pA, specA, rA, spA, int(n_sims_c), seed=42, drift=drift_c)
-            calB, resB, stB = run_product(pB, specB, rB, spB, int(n_sims_c), seed=42, drift=drift_c)
+            calA, resA, stA = run_product(pA, specA, rA, spA, int(n_sims_c), seed=42, drift=driftA)
+            calB, resB, stB = run_product(pB, specB, rB, spB, int(n_sims_c), seed=42, drift=driftB)
 
         n = int(n_sims_c)
         rows = [
