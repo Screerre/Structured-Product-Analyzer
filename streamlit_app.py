@@ -10,6 +10,7 @@ from simulation.product_engine import ProductEngine
 from analytics.probabilities import ProbabilityAnalyzer
 from market.data_provider import PRESET_TICKERS, correlation
 from ui_underlying import underlying_form, build_simulator, LOOKBACKS
+from charts import recall_chart
 
 st.set_page_config(page_title="Autocall Analyzer", layout="wide")
 st.title("Autocall Analyzer")
@@ -155,8 +156,8 @@ def mc_figure(cal, res, prod, spot):
     paths = res["paths"]
     allp = np.concatenate([np.full((len(paths), 1), spot), paths], axis=1)
 
-    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(15, 4.2),
-                                        gridspec_kw={"width_ratios": [1.5, 1, 1]})
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 4.2),
+                                   gridspec_kw={"width_ratios": [1.5, 1]})
 
     # --- Panel 1 : faisceau + percentiles + barrieres ---
     samp = paths[np.random.choice(len(paths), size=min(300, len(paths)), replace=False)]
@@ -205,15 +206,6 @@ def mc_figure(cal, res, prod, spot):
     ax2.set_title("Payoffs nominaux par issue", fontsize=10, color=INK)
     ax2.set_xlabel("Payoff (x nominal)"); ax2.set_ylabel("Frequence")
     ax2.legend(fontsize=7, framealpha=0.9); ax2.grid(alpha=0.15, axis="y")
-
-    # --- Panel 3 : rappel cumule uniquement ---
-    cum = np.cumsum(res["prob_recall"]) * 100
-    ax3.fill_between(times, 0, cum, color=GREEN, alpha=0.15)
-    ax3.plot(times, cum, color=GREEN, lw=2, marker="o", ms=3, label="Rappel cumule")
-    ax3.set_ylim(0, 100)
-    ax3.set_title("Probabilite de rappel cumulee", fontsize=10, color=INK)
-    ax3.set_xlabel("Annees"); ax3.set_ylabel("%")
-    ax3.legend(fontsize=7, framealpha=0.9); ax3.grid(alpha=0.15)
 
     fig.tight_layout()
     return fig
@@ -268,6 +260,9 @@ with tab_one:
             st.download_button("CSV", df.to_csv(index=False).encode("utf-8"),
                                "probas.csv", "text/csv")
         with s3:
+            cum = np.cumsum(res["prob_recall"]) * 100
+            st.plotly_chart(recall_chart(np.asarray(cal.times), cum),
+                            use_container_width=True)
             show_fig(mc_figure(cal, res, prod, spot))
 
 # ----- ONGLET 2 -----
