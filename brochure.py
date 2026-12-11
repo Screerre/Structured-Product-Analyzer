@@ -25,15 +25,15 @@ Cles :
 - sous_jacent : nom de l'indice ou de l'action (ex. "Euro Stoxx 50")
 - maturite_ans : duree maximale du produit en annees (nombre)
 - constatations_par_an : nombre de dates de constatation par an (1, 2, 4 ou 12)
-- coupon_annuel_pct : coupon exprime en % PAR AN du nominal (ex. 7.2). Si la brochure donne un coupon par periode, ramene-le a l'annuel.
-- type_coupon : "conditionnel" (coupon verse a chaque date si l'indice est au-dessus de la barriere de coupon, type Phoenix), "capitalise" (coupons cumules et verses uniquement a la sortie, type Athena) ou "garanti"
-- barriere_coupon_pct : barriere de versement du coupon, en % du niveau initial (ex. 70), null si le coupon n'est pas conditionnel
+- coupon_annuel_pct : coupon exprime en % PAR AN du nominal (ex. 7.2). Si la brochure donne un coupon par periode (ex. 1,80% par trimestre), ramene-le a l'annuel (1,80 x 4 = 7.2).
+- type_coupon : "conditionnel" (coupon verse a chaque date si l'indice est au-dessus de la barriere de coupon, type Phoenix), "capitalise" (gain cumule par periode ecoulee et verse uniquement a la sortie, au rappel ou a l'echeance, type Athena) ou "garanti"
+- barriere_coupon_pct : barriere de versement du coupon en cours de vie, en % du niveau initial (ex. 70), null si le coupon n'est pas conditionnel en cours de vie
 - effet_memoire : true si les coupons non verses sont rattrapes ensuite, sinon false
 - barriere_rappel_pct : barriere de remboursement anticipe automatique, en % du niveau initial (ex. 100)
-- premiere_constatation_rappel_ans : premiere date possible de rappel anticipe, en annees depuis le lancement (ex. 1 ou 0.5)
-- step_down : true si la barriere de rappel diminue au fil du temps, sinon false
+- premiere_constatation_rappel_ans : premiere date possible de rappel anticipe, en annees depuis la date de constatation initiale (ex. 1 ou 0.5)
+- step_down : true si la barriere de rappel diminue au fil du temps pendant la vie du produit, sinon false
 - step_down_pts_par_an : baisse de la barriere de rappel en points de pourcentage PAR AN (ex. 5), null s'il n'y a pas de step-down
-- barriere_capital_pct : barriere de protection du capital a l'echeance, en % du niveau initial (ex. 60)
+- barriere_capital_pct : seuil en dessous duquel le capital est perdu a l'echeance, en % du niveau initial (ex. 60 si le capital est rembourse tant que l'indice ne baisse pas de plus de 40%)
 - decrement_points_par_an : prelevement annuel en points d'indice si l'indice est a decrement fixe en points, sinon null
 """
 
@@ -48,10 +48,10 @@ PRESET_ALIASES = {"eurostoxx50": "Euro Stoxx 50", "cac40": "CAC 40", "dax": "DAX
 def _load_mistral():
     """Accepte les deux generations du SDK (import different selon la version)."""
     try:
-        from mistralai import Mistral, DocumentURLChunk
+        from mistralai.client import Mistral
     except ImportError:
-        from mistralai.client import Mistral, DocumentURLChunk
-    return Mistral, DocumentURLChunk
+        from mistralai import Mistral
+    return Mistral
 
 
 def extract_brochure(pdf_bytes: bytes, filename: str) -> dict:
@@ -61,7 +61,7 @@ def extract_brochure(pdf_bytes: bytes, filename: str) -> dict:
     except Exception:
         raise RuntimeError("cle MISTRAL_API_KEY absente des secrets Streamlit")
 
-    Mistral, DocumentURLChunk = _load_mistral()
+    Mistral = _load_mistral()
     client = Mistral(api_key=api_key)
 
     uploaded = client.files.upload(file={"file_name": filename, "content": pdf_bytes},
@@ -69,7 +69,8 @@ def extract_brochure(pdf_bytes: bytes, filename: str) -> dict:
     try:
         signed = client.files.get_signed_url(file_id=uploaded.id)
         ocr = client.ocr.process(model=MODEL_OCR,
-                                 document=DocumentURLChunk(document_url=signed.url))
+                                 document={"type": "document_url",
+                                           "document_url": signed.url})
     finally:
         try:
             client.files.delete(file_id=uploaded.id)
