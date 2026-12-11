@@ -26,6 +26,9 @@ NATURE_LABEL = {
 # Palette institutionnelle
 GREEN = "#2E6356"; GOLD = "#977B3C"; RED = "#A83838"; INK = "#15191D"; GREY = "#9AA0A6"
 
+# Nombre de trajectoires fixe : le CGP n'a pas a le choisir
+N_SIMS = 20000
+
 
 # ==================================================================
 # Helpers
@@ -54,28 +57,13 @@ def show_fig(fig):
     plt.close(fig)
 
 
-def measure_selector(prefix: str):
-    """
-    Choix de la mesure de probabilite.
-
-    Le drift risque-neutre est correct pour valoriser, mais les probabilites qui
-    en decoulent incorporent la prime de risque actions : elles sont pessimistes
-    par construction. Sur un 8 ans, l'ecart avec la mesure reelle atteint
-    facilement plusieurs points de probabilite de perte.
-    """
-    init_state(f"{prefix}_measure", "Risque-neutre (valorisation)")
-    m = st.radio("Mesure de probabilite",
-                 ["Risque-neutre (valorisation)", "Reelle (scenario client)"],
-                 horizontal=True, key=f"{prefix}_measure")
-    if m.startswith("Reelle"):
-        init_state(f"{prefix}_mu", 7.0)
-        mu = st.number_input("Rendement attendu du sous-jacent (%/an)", step=0.5,
-                             format="%.2f", key=f"{prefix}_mu",
-                             help="Taux sans risque + prime de risque actions. "
-                                  "4 a 6 points au-dessus du taux sans risque est un "
-                                  "ordre de grandeur usuel pour un indice actions large.")
-        return float(mu) / 100.0
-    return None
+def expected_return(prefix: str):
+    """Mesure reelle uniquement : le CGP saisit juste le rendement attendu."""
+    init_state(f"{prefix}_mu", 7.0)
+    mu = st.number_input("Rendement attendu du sous-jacent (%/an)", step=0.5,
+                         format="%.2f", key=f"{prefix}_mu",
+                         help="Hypothese de rendement annuel du sous-jacent sur la duree du produit.")
+    return float(mu) / 100.0
 
 
 # ==================================================================
@@ -218,14 +206,12 @@ def mc_figure(cal, res, prod, spot):
     ax2.set_xlabel("Payoff (x nominal)"); ax2.set_ylabel("Frequence")
     ax2.legend(fontsize=7, framealpha=0.9); ax2.grid(alpha=0.15, axis="y")
 
-    # --- Panel 3 : rappel cumule + survie ---
+    # --- Panel 3 : rappel cumule uniquement ---
     cum = np.cumsum(res["prob_recall"]) * 100
     ax3.fill_between(times, 0, cum, color=GREEN, alpha=0.15)
     ax3.plot(times, cum, color=GREEN, lw=2, marker="o", ms=3, label="Rappel cumule")
-    ax3.plot(times, res["prob_alive_before"] * 100, color=GREY, lw=1.4, ls="--",
-             label="Encore vivant")
     ax3.set_ylim(0, 100)
-    ax3.set_title("Rappel cumule et survie", fontsize=10, color=INK)
+    ax3.set_title("Probabilite de rappel cumulee", fontsize=10, color=INK)
     ax3.set_xlabel("Annees"); ax3.set_ylabel("%")
     ax3.legend(fontsize=7, framealpha=0.9); ax3.grid(alpha=0.15)
 
@@ -240,13 +226,11 @@ tab_one, tab_cmp, tab_corr = st.tabs(["Analyse d'un produit", "Comparer 2 produi
 
 # ----- ONGLET 1 -----
 with tab_one:
-    cns, cseed = st.columns([3, 1])
-    n_sims = cns.select_slider("Trajectoires", options=[5000, 10000, 20000, 40000],
-                               value=20000, key="single_ns")
-    fix_seed = cseed.checkbox("Graine fixe", value=True, key="single_seed_on",
-                              help="Resultats reproductibles, necessaire pour tracer "
-                                   "un devoir de conseil.")
-    drift = measure_selector("single")
+    n_sims = N_SIMS
+    fix_seed = st.checkbox("Graine fixe", value=True, key="single_seed_on",
+                           help="Resultats reproductibles, necessaire pour tracer "
+                                "un devoir de conseil.")
+    drift = expected_return("single")
 
     prod, spec, r, spot, name = product_form("S", dict(title="Produit", vol=0.20, maturity=8.0,
                                                        coupon=0.06, stepdown=True))
@@ -264,26 +248,19 @@ with tab_one:
         s1, s2, s3 = st.tabs(["Synthese", "Probas par date", "Graphiques"])
         with s1:
             c = st.columns(4)
-            pa = stats['prob_autocall']; pl = stats['prob_loss']
+            pa = stats['prob_autocall']; pl = stats['prob_loss']; pm = stats['prob_maturity']
             c[0].metric("Proba de rappel", f"{pa*100:.1f}%",
                         f"± {mc_error(pa, n)*100:.2f} pt", delta_color="off")
             c[1].metric("Proba de perte", f"{pl*100:.1f}%",
                         f"± {mc_error(pl, n)*100:.2f} pt", delta_color="off")
-            c[2].metric("Duree de vie", f"{stats['expected_life']:.2f} ans")
-            if drift is None:
-                se_fv = 1.96 * float(np.std(res["pv"]) / np.sqrt(n))
-                c[3].metric("Valeur actualisee", f"{stats['fair_value']*100:.1f}%",
-                            f"± {se_fv*100:.2f} pt", delta_color="off")
-            else:
-                c[3].metric("Valeur actualisee", "n/a")
-            c2 = st.columns(4)
-            pm = stats['prob_maturity']
-            c2[0].metric("Va au terme", f"{pm*100:.1f}%",
-                         f"± {mc_error(pm, n)*100:.2f} pt", delta_color="off")
-            c2[1].metric("Coupons moyens", f"{stats['avg_coupon']:.3f}")
-            c2[2].metric("Rendt annualise", f"{stats['ann_return_mean']*100:+.2f}%")
-            c2[3].metric("Pire 5% payoff", f"{stats['p5_payoff']:.3f}")
-           
+            c[2].metric("Va au terme", f"{pm*100:.1f}%",
+                        f"± {mc_error(pm, n)*100:.2f} pt", delta_color="off")
+            c[3].metric("Duree de vie", f"{stats['expected_life']:.2f} ans")
+            c2 = st.columns(3)
+            c2[0].metric("Coupons moyens", f"{stats['avg_coupon']:.3f}")
+            c2[1].metric("Rendt annualise", f"{stats['ann_return_mean']*100:+.2f}%")
+            c2[2].metric("Pire 5% payoff", f"{stats['p5_payoff']:.3f}")
+
         with s2:
             st.markdown("**Lecture des probabilites** (toutes inconditionnelles sauf indication) :")
             df = an.per_date_table(res, start_date=prod.start_date)
@@ -297,9 +274,8 @@ with tab_one:
 # ----- ONGLET 2 -----
 with tab_cmp:
     st.markdown("Configure deux produits et compare-les cote a cote.")
-    n_sims_c = st.select_slider("Trajectoires", options=[5000, 10000, 20000],
-                                value=10000, key="cmp_ns")
-    drift_c = measure_selector("cmp")
+    n_sims_c = N_SIMS
+    drift_c = expected_return("cmp")
 
     colA, colB = st.columns(2)
     with colA:
@@ -327,9 +303,6 @@ with tab_cmp:
             ("Pire 5% (payoff)", f"{stA['p5_payoff']:.3f}", f"{stB['p5_payoff']:.3f}"),
             ("Coupons moyens", f"{stA['avg_coupon']:.3f}", f"{stB['avg_coupon']:.3f}"),
         ]
-        if drift_c is None:
-            rows.append(("Valeur actualisee", f"{stA['fair_value']*100:.1f}%",
-                         f"{stB['fair_value']*100:.1f}%"))
         dfc = pd.DataFrame(rows, columns=["Critere", f"A - {pA.name}", f"B - {pB.name}"])
         st.dataframe(dfc, use_container_width=True, hide_index=True)
 
@@ -406,11 +379,10 @@ with tab_corr:
 
                 lvl = "faible" if abs(corr) < 0.3 else ("moderee" if abs(corr) < 0.7 else "forte")
                 st.caption(
-                    f"Correlation {lvl}. Pour un worst-of, plus la correlation est faible, plus "
-                    f"le coupon offert est eleve (le client vend de la correlation). "
-                    f"R2 = {r2*100:.1f}% de la variance de {t2} expliquee lineairement par {t1}. "
-                    f"La correlation glissante ci-dessous montre a quel point ce chiffre unique "
-                    f"est instable, et elle monte vers 1 dans les phases de stress.")
+                    f"Correlation {lvl}. Pour un worst-of, plus la correlation est faible, "
+                    f"plus le coupon offert est eleve (le client vend de la correlation). "
+                    f"La courbe glissante ci-dessous montre que ce chiffre varie dans le temps "
+                    f"et qu'il monte vers 1 dans les phases de stress.")
 
                 figr, (axS, axR2) = plt.subplots(1, 2, figsize=(13, 5))
                 axS.scatter(a * 100, b * 100, s=8, alpha=0.35, color=GREEN)
