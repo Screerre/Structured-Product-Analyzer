@@ -9,6 +9,7 @@ from simulation.product_engine import ProductEngine
 from analytics.probabilities import ProbabilityAnalyzer
 from market.data_provider import PRESET_TICKERS, correlation
 from ui_underlying import underlying_form, build_simulator, LOOKBACKS
+from brochure import brochure_uploader
 from charts import (recall_chart, recall_compare_chart, outcomes_chart,
                     scenarios_chart, performance_chart, rolling_corr_chart)
 
@@ -77,6 +78,7 @@ def outcome_shares(res):
 def product_form(prefix: str, defaults: dict):
     """Formulaire produit. Retourne (product, spec, r, spot, name)."""
     st.markdown(f"#### {defaults['title']}")
+    brochure_uploader(prefix)
 
     spec = underlying_form(prefix, default_vol=defaults["vol"])
     name = spec.get("name") or "Sous-jacent"
@@ -116,8 +118,8 @@ def product_form(prefix: str, defaults: dict):
     c9, c10 = st.columns(2)
     cbar = field(c9, "Barr. coupon (%)", f"{prefix}_cbar_pct", 70.0, step=1.0,
                  disabled=(cnat != "conditional"), min_value=0.0) / 100.0
-    cmem = c10.checkbox("Memoire", value=True, disabled=(cnat != "conditional"),
-                        key=f"{prefix}_cmem")
+    init_state(f"{prefix}_cmem", True)
+    cmem = c10.checkbox("Memoire", disabled=(cnat != "conditional"), key=f"{prefix}_cmem")
 
     st.caption("Rappel & protection")
     c11, c12 = st.columns(2)
@@ -126,7 +128,8 @@ def product_form(prefix: str, defaults: dict):
     init_state(f"{prefix}_fc", 1.0)
     fcall = c12.number_input("1re constat. (an)", step=0.25, format="%.2f", key=f"{prefix}_fc")
     c13, c14 = st.columns(2)
-    usd = c13.checkbox("Step-down", value=defaults["stepdown"], key=f"{prefix}_usd")
+    init_state(f"{prefix}_usd", bool(defaults["stepdown"]))
+    usd = c13.checkbox("Step-down", key=f"{prefix}_usd")
     sd = field(c14, "Step-down (pts/an)", f"{prefix}_sd_pct", 5.0, step=0.5,
                disabled=not usd, min_value=0.0) / 100.0
     kbar = field(st, "Barr. protection capital (%)", f"{prefix}_kbar_pct", 60.0, step=1.0,
