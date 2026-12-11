@@ -88,7 +88,17 @@ def extract_brochure(pdf_bytes: bytes, filename: str) -> dict:
         response_format={"type": "json_object"},
         temperature=0,
     )
-    return json.loads(resp.choices[0].message.content)
+    content = resp.choices[0].message.content
+    if isinstance(content, list):
+        content = "".join(
+            (c.get("text", "") if isinstance(c, dict) else (getattr(c, "text", "") or ""))
+            for c in content)
+    content = (content or "").strip()
+    if content.startswith("```"):
+        content = content.strip("`").strip()
+        if content.lower().startswith("json"):
+            content = content[4:]
+    return json.loads(content)
 
 
 # ------------------------------------------------------------------
