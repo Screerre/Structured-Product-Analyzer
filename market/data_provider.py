@@ -144,3 +144,22 @@ def correlation(ticker1: str, ticker2: str, lookback_days: int = 365):
     corr = float(rr.corr().iloc[0, 1])
     info = f"Correlation {corr:+.2f} sur {len(rr)} jours communs"
     return corr, info, rr
+
+
+def hist_annual_return(ticker: str, lookback_days: int = 365):
+    """
+    Rendement annualise historique (compose, dividendes inclus) sur la fenetre.
+    Retourne None si les donnees sont indisponibles ou trop courtes. Ne leve jamais.
+    Reutilise le meme telechargement (et le meme cache) que la volatilite.
+    """
+    close, _ = _download_close(ticker, lookback_days)
+    if close is None:
+        return None
+    try:
+        years = (close.index[-1] - close.index[0]).days / 365.25
+        first = float(close.iloc[0])
+        if years < 0.25 or first <= 0:
+            return None
+        return float((float(close.iloc[-1]) / first) ** (1.0 / years) - 1.0)
+    except Exception:
+        return None
