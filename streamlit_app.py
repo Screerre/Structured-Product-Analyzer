@@ -233,7 +233,6 @@ with tab_one:
         an = ProbabilityAnalyzer()
         n = int(n_sims)
 
-
         s1, s2, s3 = st.tabs(["Synthese", "Probas par date", "Graphiques"])
         with s1:
             c = st.columns(4)
