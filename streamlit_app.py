@@ -261,14 +261,6 @@ with tab_one:
         an = ProbabilityAnalyzer()
         n = int(n_sims)
 
-        if drift is None:
-            st.warning("Mesure risque-neutre : la valeur actualisee est correcte, mais les "
-                       "probabilites affichees sont pessimistes car elles integrent la prime "
-                       "de risque actions. Ne pas les presenter telles quelles a un client.")
-        else:
-            st.warning(f"Mesure reelle (rendement attendu {drift*100:.2f}%/an) : les "
-                       "probabilites sont exploitables, mais la valeur actualisee n'a plus "
-                       "de sens dans ce mode. Elle est masquee.")
 
         s1, s2, s3 = st.tabs(["Synthese", "Probas par date", "Graphiques"])
         with s1:
@@ -309,10 +301,6 @@ with tab_one:
                                "probas.csv", "text/csv")
         with s3:
             show_fig(mc_figure(cal, res, prod, spot))
-        st.info("Volatilite historique, plate, sans smile. Les barrieres profondes sont donc "
-                "sous-estimees : un put a 60% se traite en pratique a une vol implicite bien "
-                "superieure a la vol ATM. Outil CGP interne, ne remplace pas une valorisation "
-                "emetteur.")
 
 # ----- ONGLET 2 -----
 with tab_cmp:
