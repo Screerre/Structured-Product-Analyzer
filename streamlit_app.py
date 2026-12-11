@@ -13,7 +13,6 @@ from ui_underlying import underlying_form, build_simulator, LOOKBACKS
 
 st.set_page_config(page_title="Autocall Analyzer", layout="wide")
 st.title("Autocall Analyzer")
-st.caption("Outil d'aide a la decision pour CGP. Aucune donnee client.")
 
 PRESET_KEYS = list(PRESET_TICKERS.keys())
 
@@ -284,16 +283,9 @@ with tab_one:
             c2[1].metric("Coupons moyens", f"{stats['avg_coupon']:.3f}")
             c2[2].metric("Rendt annualise", f"{stats['ann_return_mean']*100:+.2f}%")
             c2[3].metric("Pire 5% payoff", f"{stats['p5_payoff']:.3f}")
-            st.caption("Les marges sont des intervalles de confiance a 95% dus au seul bruit "
-                       "Monte Carlo. Elles ne disent rien de l'erreur de modele, qui est "
-                       "bien plus grande.")
+           
         with s2:
             st.markdown("**Lecture des probabilites** (toutes inconditionnelles sauf indication) :")
-            st.caption(
-                "Survie a la date = proba d'atteindre la constatation sans rappel anterieur. "
-                "Rappel a cette date = proba d'etre rappele pile a cette date. "
-                "Rappel sachant vivant = proba conditionnelle de rappel sachant qu'on n'a pas "
-                "encore ete rappele. Rappel cumule = proba d'avoir ete rappele a cette date ou avant.")
             df = an.per_date_table(res, start_date=prod.start_date)
             st.dataframe(df, use_container_width=True, hide_index=True,
                          height=min(560, 40 + 28 * len(df)))
@@ -371,8 +363,6 @@ with tab_cmp:
 # ----- ONGLET 3 : CORRELATION -----
 with tab_corr:
     st.markdown("Correlation **historique** des rendements quotidiens entre deux sous-jacents.")
-    st.caption("Mesure realisee sur le passe. Ce n'est pas la correlation implicite d'un desk, "
-               "mais un ordre de grandeur utile pour juger un worst-of.")
 
     def _on_corr_preset(slot: str):
         p = st.session_state[f"corr_p{slot}"]
