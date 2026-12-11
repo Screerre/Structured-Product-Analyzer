@@ -1,7 +1,6 @@
 import streamlit as st
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 from datetime import date
 
 from core.product import StructuredProduct, Underlying, Coupon, Autocall, CapitalProtection
@@ -10,7 +9,8 @@ from simulation.product_engine import ProductEngine
 from analytics.probabilities import ProbabilityAnalyzer
 from market.data_provider import PRESET_TICKERS, correlation
 from ui_underlying import underlying_form, build_simulator, LOOKBACKS
-from charts import recall_chart
+from charts import (recall_chart, recall_compare_chart, outcomes_chart,
+                    scenarios_chart, performance_chart, rolling_corr_chart)
 
 st.set_page_config(page_title="Autocall Analyzer", layout="wide")
 st.title("Autocall Analyzer")
@@ -24,14 +24,11 @@ NATURE_LABEL = {
     "guaranteed": "Garanti",
 }
 
-# Palette institutionnelle
-GREEN = "#2E6356"; GOLD = "#977B3C"; RED = "#A83838"; INK = "#15191D"; GREY = "#9AA0A6"
-
 # Nombre de trajectoires fixe : le CGP n'a pas a le choisir
 N_SIMS = 20000
-MU_MIN = 0.0
-MU_MAX = 0.10
-MU_DEFAUT = 0.07
+
+# Prime de risque actions retenue (CAPM, beta = 1 pour un indice large)
+PRIME_RISQUE = 0.05
 
 
 # ==================================================================
@@ -43,44 +40,35 @@ def init_state(key, default):
     return key
 
 
-def num5(container, label, key, default, step=0.00001, disabled=False):
+def field(container, label, key, default, step=1.0, disabled=False, min_value=None):
     """
-    number_input a 5 decimales pilote UNIQUEMENT par session_state.
+    number_input a 2 decimales pilote UNIQUEMENT par session_state.
 
     Des qu'un widget a un `key`, Streamlit ignore l'argument `value=` aux reruns
-    suivants : session_state fait autorite. On initialise donc la cle en amont et
-    toute mise a jour externe ecrit directement dedans, depuis un callback.
+    suivants : session_state fait autorite. On initialise donc la cle en amont.
     """
     init_state(key, float(default))
-    return container.number_input(label, step=step, format="%.5f", key=key, disabled=disabled)
+    return container.number_input(label, step=step, format="%.2f", key=key,
+                                  disabled=disabled, min_value=min_value)
 
 
-def show_fig(fig):
-    """Affiche puis libere la figure : sans close, matplotlib fuit a chaque rerun."""
-    st.pyplot(fig)
-    plt.close(fig)
-
-
-def expected_return(spec: dict):
+def expected_return(r: float) -> float:
     """
-    Rendement attendu calcule automatiquement a partir de l'historique du sous-jacent
-    (rendement annualise sur la fenetre de calibration). Non modifiable.
-    Borne entre MU_MIN et MU_MAX : un historique brut est trop instable pour etre
-    projete tel quel sur la duree du produit.
+    Rendement attendu du sous-jacent sous la mesure reelle (CAPM) :
+    taux sans risque + prime de risque actions, avec un beta de 1 (indice large).
+    Calcule automatiquement, non modifiable.
     """
-    raw = spec.get("mu_hist")
-    if raw is None:
-        st.metric("Rendement attendu du sous-jacent", f"{MU_DEFAUT*100:.1f}% /an")
-        st.caption("Historique indisponible : hypothese par defaut.")
-        return MU_DEFAUT
-    mu = min(max(float(raw), MU_MIN), MU_MAX)
+    mu = r + PRIME_RISQUE
     st.metric("Rendement attendu du sous-jacent", f"{mu*100:.1f}% /an")
-    if abs(mu - raw) > 1e-9:
-        st.caption(f"Rendement historique brut : {raw*100:+.1f}% /an, "
-                   f"retenu dans la fourchette {MU_MIN*100:.0f}% a {MU_MAX*100:.0f}%.")
-    else:
-        st.caption("Rendement annualise historique du sous-jacent.")
+    st.caption(f"Taux sans risque {r*100:.1f}% + prime de risque actions {PRIME_RISQUE*100:.1f}%.")
     return mu
+
+
+def outcome_shares(res):
+    """Parts (rappele, terme sans perte, perte en capital), somme = 1."""
+    stt = np.array([str(s) for s in res["status"]])
+    return (float((stt == "autocall").mean()), float((stt == "maturity").mean()),
+            float((stt == "loss").mean()))
 
 
 # ==================================================================
@@ -95,8 +83,8 @@ def product_form(prefix: str, defaults: dict):
 
     st.divider()
     c3, c4 = st.columns(2)
-    spot = num5(c3, "Niveau initial", f"{prefix}_spot", 100.0, step=1.0)
-    r = num5(c4, "Taux sans risque", f"{prefix}_r", 0.025)
+    spot = field(c3, "Niveau initial", f"{prefix}_spot", 100.0, step=1.0, min_value=0.01)
+    r = field(c4, "Taux sans risque (%)", f"{prefix}_r_pct", 2.5, step=0.1) / 100.0
     c5, c6 = st.columns(2)
     init_state(f"{prefix}_mat", float(defaults["maturity"]))
     maturity = c5.number_input("Maturite (ans)", step=0.25, format="%.2f", key=f"{prefix}_mat")
@@ -107,7 +95,8 @@ def product_form(prefix: str, defaults: dict):
 
     st.caption("Coupon")
     c7, c8 = st.columns(2)
-    crate_annual = num5(c7, "Coupon annuel", f"{prefix}_cr", defaults["coupon"])
+    crate_annual = field(c7, "Coupon annuel (%)", f"{prefix}_cr_pct",
+                         defaults["coupon"] * 100, step=0.25, min_value=0.0) / 100.0
     init_state(f"{prefix}_cnat", "conditional")
     cnat = c8.selectbox("Nature", NATURES, format_func=lambda x: NATURE_LABEL[x],
                         key=f"{prefix}_cnat")
@@ -125,20 +114,23 @@ def product_form(prefix: str, defaults: dict):
                    f"({FREQ_LABEL[frequency].lower()}, {round(1/step)}/an).")
 
     c9, c10 = st.columns(2)
-    cbar = num5(c9, "Barr. coupon", f"{prefix}_cbar", 0.70, step=0.01,
-                disabled=(cnat != "conditional"))
+    cbar = field(c9, "Barr. coupon (%)", f"{prefix}_cbar_pct", 70.0, step=1.0,
+                 disabled=(cnat != "conditional"), min_value=0.0) / 100.0
     cmem = c10.checkbox("Memoire", value=True, disabled=(cnat != "conditional"),
                         key=f"{prefix}_cmem")
 
     st.caption("Rappel & protection")
     c11, c12 = st.columns(2)
-    abar = num5(c11, "Barr. rappel", f"{prefix}_abar", 1.00, step=0.01)
+    abar = field(c11, "Barr. rappel (%)", f"{prefix}_abar_pct", 100.0, step=1.0,
+                 min_value=0.0) / 100.0
     init_state(f"{prefix}_fc", 1.0)
     fcall = c12.number_input("1re constat. (an)", step=0.25, format="%.2f", key=f"{prefix}_fc")
     c13, c14 = st.columns(2)
     usd = c13.checkbox("Step-down", value=defaults["stepdown"], key=f"{prefix}_usd")
-    sd = num5(c14, "Step-down pts/an", f"{prefix}_sd", 0.05, step=0.01, disabled=not usd)
-    kbar = num5(st, "Barr. protection capital", f"{prefix}_kbar", 0.60, step=0.01)
+    sd = field(c14, "Step-down (pts/an)", f"{prefix}_sd_pct", 5.0, step=0.5,
+               disabled=not usd, min_value=0.0) / 100.0
+    kbar = field(st, "Barr. protection capital (%)", f"{prefix}_kbar_pct", 60.0, step=1.0,
+                 min_value=0.0) / 100.0
 
     product = StructuredProduct(
         name=f"Autocall {name}", maturity_years=float(maturity),
@@ -163,70 +155,6 @@ def mc_error(p: float, n: int) -> float:
     return 1.96 * float(np.sqrt(max(p * (1 - p), 0.0) / n))
 
 
-# ==================================================================
-# Graphiques Monte Carlo
-# ==================================================================
-def mc_figure(cal, res, prod, spot):
-    times = np.asarray(cal.times)
-    t_axis = np.concatenate([[0.0], times])
-    paths = res["paths"]
-    allp = np.concatenate([np.full((len(paths), 1), spot), paths], axis=1)
-
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 4.2),
-                                   gridspec_kw={"width_ratios": [1.5, 1]})
-
-    # --- Panel 1 : faisceau + percentiles + barrieres ---
-    samp = paths[np.random.choice(len(paths), size=min(300, len(paths)), replace=False)]
-    for row in samp:
-        ax1.plot(t_axis, np.concatenate([[spot], row]), color=GREEN, alpha=0.05, lw=0.7)
-    ax1.plot([], [], color=GREEN, alpha=0.5, lw=1, label="Trajectoires simulees")
-    for q, col, l in [(5, RED, "Percentile 5%"), (50, INK, "Mediane"), (95, GOLD, "Percentile 95%")]:
-        ax1.plot(t_axis, np.percentile(allp, q, axis=0), color=col, lw=2, label=l)
-
-    # Barriere de rappel EN ESCALIER : avec un step-down elle decroit, une
-    # horizontale donnait un visuel faux des que la case etait cochee.
-    bp = res.get("barrier_path")
-    if bp is not None and np.any(~np.isnan(bp)):
-        ok = ~np.isnan(bp)
-        ax1.step(times[ok], bp[ok] * spot, where="post", color=GOLD, ls="--", lw=1.5,
-                 label="Barriere de rappel")
-    else:
-        ax1.axhline(spot * prod.autocall.barrier, ls="--", color=GOLD, lw=1.2,
-                    label="Barriere de rappel")
-    ax1.axhline(spot * prod.capital.barrier, ls="--", color=RED, lw=1.2,
-                label="Barriere de capital")
-    ax1.axhline(spot, ls=":", color=GREY, lw=1, label="Niveau initial")
-    ax1.set_title("Diffusion Monte Carlo du sous-jacent", fontsize=10, color=INK)
-    ax1.set_xlabel("Annees"); ax1.set_ylabel("Niveau (base 100)")
-    ax1.legend(fontsize=7, loc="upper left", framealpha=0.9)
-    ax1.grid(alpha=0.15)
-
-    # --- Panel 2 : payoffs VENTILES PAR ISSUE ---
-    # La distribution est fortement multimodale (une masse par date de rappel).
-    # Un histogramme unique melange trois situations que le client doit distinguer.
-    pf = np.asarray(res["payoff"], dtype=float)
-    stt = np.array([str(s) for s in res["status"]])
-    groups = [("autocall", "Rappele", GREEN), ("maturity", "Terme sans perte", GOLD),
-              ("loss", "Perte en capital", RED)]
-    data, labs, cols = [], [], []
-    for k, lab, col in groups:
-        sel = stt == k
-        if sel.any():
-            data.append(pf[sel]); labs.append(f"{lab} ({sel.mean()*100:.0f}%)"); cols.append(col)
-    if data:
-        ax2.hist(data, bins=40, stacked=True, color=cols, label=labs,
-                 edgecolor="white", lw=0.3)
-    ax2.axvline(1.0, color=GREY, ls=":", lw=1.2, label="Capital (100%)")
-    ax2.axvline(np.percentile(pf, 5), color=INK, ls="--", lw=1.4,
-                label=f"P5 {np.percentile(pf,5):.2f}")
-    ax2.set_title("Payoffs nominaux par issue", fontsize=10, color=INK)
-    ax2.set_xlabel("Payoff (x nominal)"); ax2.set_ylabel("Frequence")
-    ax2.legend(fontsize=7, framealpha=0.9); ax2.grid(alpha=0.15, axis="y")
-
-    fig.tight_layout()
-    return fig
-
-
 # ============================================================
 # ONGLETS
 # ============================================================
@@ -238,7 +166,7 @@ with tab_one:
 
     prod, spec, r, spot, name = product_form("S", dict(title="Produit", vol=0.20, maturity=8.0,
                                                        coupon=0.06, stepdown=True))
-    drift = expected_return(spec)
+    drift = expected_return(r)
 
     if not spec.get("ready", True):
         st.warning("Calibre d'abord le sous-jacent.")
@@ -275,10 +203,16 @@ with tab_one:
             st.download_button("CSV", df.to_csv(index=False).encode("utf-8"),
                                "probas.csv", "text/csv")
         with s3:
+            p_rap, p_ter, p_per = outcome_shares(res)
+            st.plotly_chart(outcomes_chart([("Produit", p_rap, p_ter, p_per)]),
+                            use_container_width=True)
             cum = np.cumsum(res["prob_recall"]) * 100
             st.plotly_chart(recall_chart(np.asarray(cal.times), cum),
                             use_container_width=True)
-            show_fig(mc_figure(cal, res, prod, spot))
+            st.plotly_chart(
+                scenarios_chart(cal.times, res["paths"], spot, res.get("barrier_path"),
+                                prod.autocall.barrier, prod.capital.barrier),
+                use_container_width=True)
 
 # ----- ONGLET 2 -----
 with tab_cmp:
@@ -289,11 +223,11 @@ with tab_cmp:
     with colA:
         pA, specA, rA, spA, nA = product_form("A", dict(title="Produit A", vol=0.20,
                                                         maturity=8.0, coupon=0.06, stepdown=True))
-        driftA = expected_return(specA)
+        driftA = expected_return(rA)
     with colB:
         pB, specB, rB, spB, nB = product_form("B", dict(title="Produit B", vol=0.22,
                                                         maturity=6.0, coupon=0.05, stepdown=False))
-        driftB = expected_return(specB)
+        driftB = expected_return(rB)
 
     if not (specA.get("ready", True) and specB.get("ready", True)):
         st.warning("Calibre les deux sous-jacents.")
@@ -303,7 +237,6 @@ with tab_cmp:
             calA, resA, stA = run_product(pA, specA, rA, spA, int(n_sims_c), seed=42, drift=driftA)
             calB, resB, stB = run_product(pB, specB, rB, spB, int(n_sims_c), seed=42, drift=driftB)
 
-        n = int(n_sims_c)
         rows = [
             ("Proba de rappel", f"{stA['prob_autocall']*100:.1f}%", f"{stB['prob_autocall']*100:.1f}%"),
             ("Proba de perte", f"{stA['prob_loss']*100:.1f}%", f"{stB['prob_loss']*100:.1f}%"),
@@ -316,29 +249,15 @@ with tab_cmp:
         dfc = pd.DataFrame(rows, columns=["Critere", f"A - {pA.name}", f"B - {pB.name}"])
         st.dataframe(dfc, use_container_width=True, hide_index=True)
 
-        marge = mc_error(0.5, n) * 100
-
-        figc, (axL, axR) = plt.subplots(1, 2, figsize=(14, 4))
-        axL.hist(resA["payoff"], bins=45, alpha=0.55, color=GREEN, label=f"A - {pA.name}",
-                 edgecolor="white", lw=0.3)
-        axL.hist(resB["payoff"], bins=45, alpha=0.55, color=GOLD, label=f"B - {pB.name}",
-                 edgecolor="white", lw=0.3)
-        axL.axvline(1.0, color=RED, ls="--", lw=1.2, label="Capital (100%)")
-        axL.set_title("Distribution des payoffs", fontsize=10, color=INK)
-        axL.set_xlabel("Payoff (x nominal)"); axL.set_ylabel("Frequence")
-        axL.legend(fontsize=7, framealpha=0.9); axL.grid(alpha=0.15, axis="y")
-
-        tA = np.asarray(calA.times); tB = np.asarray(calB.times)
-        axR.plot(tA, np.cumsum(resA["prob_recall"]) * 100, color=GREEN, lw=2, marker="o",
-                 ms=3, label=f"A - {pA.name}")
-        axR.plot(tB, np.cumsum(resB["prob_recall"]) * 100, color=GOLD, lw=2, marker="s",
-                 ms=3, label=f"B - {pB.name}")
-        axR.set_ylim(0, 100)
-        axR.set_title("Proba de rappel cumulee", fontsize=10, color=INK)
-        axR.set_xlabel("Annees"); axR.set_ylabel("%")
-        axR.legend(fontsize=8, framealpha=0.9); axR.grid(alpha=0.15)
-        figc.tight_layout()
-        show_fig(figc)
+        lab_a = f"A - {pA.name}"
+        lab_b = f"B - {pB.name}"
+        st.plotly_chart(
+            outcomes_chart([(lab_a, *outcome_shares(resA)), (lab_b, *outcome_shares(resB))]),
+            use_container_width=True)
+        st.plotly_chart(
+            recall_compare_chart(np.asarray(calA.times), np.cumsum(resA["prob_recall"]) * 100, lab_a,
+                                 np.asarray(calB.times), np.cumsum(resB["prob_recall"]) * 100, lab_b),
+            use_container_width=True)
 
 # ----- ONGLET 3 : CORRELATION -----
 with tab_corr:
@@ -394,25 +313,15 @@ with tab_corr:
                     f"La courbe glissante ci-dessous montre que ce chiffre varie dans le temps "
                     f"et qu'il monte vers 1 dans les phases de stress.")
 
-                figr, (axS, axR2) = plt.subplots(1, 2, figsize=(13, 5))
-                axS.scatter(a * 100, b * 100, s=8, alpha=0.35, color=GREEN)
-                xs = np.linspace(a.min(), a.max(), 100)
-                axS.plot(xs * 100, (alpha + beta * xs) * 100, color=RED, lw=1.8,
-                         label=f"y = {beta:.2f}x {'+' if alpha>=0 else '-'} {abs(alpha)*100:.3f}%")
-                axS.axhline(0, color=GREY, lw=0.6); axS.axvline(0, color=GREY, lw=0.6)
-                axS.set_xlabel(f"Rendt quotidien {t1} (%)"); axS.set_ylabel(f"Rendt quotidien {t2} (%)")
-                axS.set_title(f"Nuage + regression - r = {corr:+.2f}", fontsize=10, color=INK)
-                axS.legend(fontsize=8, framealpha=0.9); axS.grid(alpha=0.15)
-
+                lvl_a = 100 * np.exp(np.cumsum(a))
+                lvl_b = 100 * np.exp(np.cumsum(b))
                 roll = rr.iloc[:, 0].rolling(60).corr(rr.iloc[:, 1]).dropna()
-                axR2.plot(range(len(roll)), roll.to_numpy(), color=GREEN, lw=1.4)
-                axR2.axhline(corr, color=RED, ls="--", lw=1.2, label=f"Moyenne periode {corr:+.2f}")
-                axR2.set_ylim(-1, 1)
-                axR2.set_xlabel("Jours (fenetre glissante 60j)"); axR2.set_ylabel("Correlation")
-                axR2.set_title("Correlation glissante 60 jours", fontsize=10, color=INK)
-                axR2.legend(fontsize=8, framealpha=0.9); axR2.grid(alpha=0.15)
-                figr.tight_layout()
-                show_fig(figr)
+                g1, g2 = st.columns(2)
+                g1.plotly_chart(performance_chart(list(rr.index), lvl_a, lvl_b, t1, t2),
+                                use_container_width=True)
+                if len(roll) > 1:
+                    g2.plotly_chart(rolling_corr_chart(list(roll.index), roll.to_numpy(), corr),
+                                    use_container_width=True)
             else:
                 st.warning(info)
         else:
