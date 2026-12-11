@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from market.data_provider import PRESET_TICKERS, fetch_market_data
+from market.data_provider import PRESET_TICKERS, fetch_market_data, hist_annual_return
 from market.basket_data import fetch_basket, reconstruct_index, basket_vol
 from simulation.montecarlo import MarketSimulator
 from simulation.basket import BasketSimulator
@@ -45,21 +45,6 @@ def _cagr(levels) -> float | None:
         return float((lv.iloc[-1] / lv.iloc[0]) ** (1.0 / years) - 1.0)
     except Exception:
         return None
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def _hist_return_single(ticker: str, days: int) -> float | None:
-    """Rendement annualise historique d'un ticker (dividendes inclus) sur la fenetre."""
-    try:
-        import yfinance as yf
-        start = pd.Timestamp.today().normalize() - pd.Timedelta(days=int(days))
-        h = yf.Ticker(ticker).history(start=start, auto_adjust=True)
-        if h is None or len(h) == 0:
-            return None
-        return _cagr(h["Close"])
-    except Exception:
-        return None
-
 
 # ==================================================================
 # Callbacks
@@ -166,7 +151,7 @@ def underlying_form(prefix: str, default_vol: float = 0.20) -> dict:
 
         name = preset if preset != "Personnalise" else (ticker or "Sous-jacent")
         tkr_clean = str(ticker).strip()
-        mu_hist = (_hist_return_single(tkr_clean, LOOKBACKS[st.session_state[f"{prefix}_win"]])
+                mu_hist = (hist_annual_return(tkr_clean, LOOKBACKS[st.session_state[f"{prefix}_win"]])
                    if tkr_clean else None)
         return {"mode": "single", "ready": bool(tkr_clean), "name": name,
                 "ticker": ticker, "vol": float(vol), "mu_hist": mu_hist,
