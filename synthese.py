@@ -139,13 +139,223 @@ def _eur(x: float) -> str:
     return f"{x:,.0f}".replace(",", " ") + " €"
 
 
+def _tree(df: pd.DataFrame, path: list, value: str = "Valeur_actuelle") -> list:
+    """Arbre imbrique {name, children | value} suivant les colonnes de `path`."""
+    out = []
+    for key, g in df.groupby(path[0], sort=False):
+        node = {"name": str(key)}
+        if len(path) == 1:
+            node["value"] = float(g[value].sum())
+        else:
+            node["children"] = _tree(g, path[1:], value)
+        out.append(node)
+    return out
+
+
+SUNBURST_HTML = r"""
+<style>
+html,body{margin:0;background:#000;overflow:hidden}
+#wrap{position:relative;width:100%;height:__H__px;background:#000;
+  font-family:'Source Sans Pro','Helvetica Neue',Arial,sans-serif;user-select:none}
+svg{width:100%;height:100%;display:block}
+.arc{stroke:#000;stroke-width:1.6;cursor:pointer;transition:fill .55s ease,filter .15s}
+.arc.leaf{cursor:default}
+.arc:hover{filter:brightness(1.2)}
+.lbl{fill:#fff;font-weight:600;pointer-events:none;paint-order:stroke;
+  stroke:rgba(0,0,0,.5);stroke-width:2.4px;stroke-linejoin:round;animation:fi .45s ease both}
+@keyframes fi{from{opacity:0}to{opacity:1}}
+#tip{position:absolute;pointer-events:none;background:#111418;border:1px solid #4EA8DE;color:#fff;
+  padding:8px 11px;font-size:12.5px;line-height:1.45;border-radius:3px;display:none;white-space:nowrap}
+#hole{cursor:default}
+.c1{fill:#D7DCE2;font-size:15px;font-weight:600;text-anchor:middle}
+.c2{fill:#4EA8DE;font-size:23px;font-weight:700;text-anchor:middle}
+.c3{fill:#8794A3;font-size:12px;text-anchor:middle}
+#ttl{position:absolute;left:2px;top:0;color:#4EA8DE;font-size:13px;letter-spacing:.6px}
+#hint{position:absolute;right:2px;top:1px;color:#5d6773;font-size:11.5px}
+</style>
+<div id="wrap">
+  <div id="ttl">REPARTITION DE L'ENCOURS</div>
+  <svg id="svg" viewBox="-350 -330 700 660">
+    <g id="arcs"></g>
+    <circle id="hole" r="86" fill="#000" stroke="#1B1F24" stroke-width="1.5"></circle>
+    <g id="lbls"></g>
+    <text id="t1" class="c1" y="-14"></text>
+    <text id="t2" class="c2" y="16"></text>
+    <text id="t3" class="c3" y="38"></text>
+  </svg>
+  <div id="hint">Clique sur une part pour zoomer, au centre pour remonter</div>
+  <div id="tip"></div>
+</div>
+<script>
+const DATA = __DATA__;
+const ROOT_LABEL = __LABEL__;
+const PALETTE = ["#4EA8DE","#3FB68B","#8A7FD6","#D9798B","#4FB3BF","#B084CC","#7FA7C9","#6FB38A","#A3B3C4","#C48BA8"];
+const R = 322, HOLE = 90, TAU = Math.PI * 2, NS = "http://www.w3.org/2000/svg";
+const nf = new Intl.NumberFormat('fr-FR', {maximumFractionDigits: 0});
+const eur = v => nf.format(Math.round(v)).replace(/[  ]/g, ' ') + ' €';
+const pct = v => (v * 100).toFixed(1).replace('.', ',') + ' %';
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+function build(n, parent, depth) {
+  const node = {name: n.name, parent, depth, children: [], value: 0};
+  if (n.children && n.children.length) {
+    node.children = n.children.map(c => build(c, node, depth + 1));
+    node.children.sort((a, b) => b.value - a.value);
+    node.value = node.children.reduce((s, c) => s + c.value, 0);
+  } else { node.value = n.value; }
+  node.h = node.children.length ? 1 + Math.max(...node.children.map(c => c.h)) : 0;
+  return node;
+}
+const root = build({name: ROOT_LABEL, children: DATA}, null, 0);
+(function part(n, x0) {
+  n.x0 = x0; let x = x0;
+  for (const c of n.children) { part(c, x); x += c.value / root.value; }
+  n.x1 = x0 + n.value / root.value;
+})(root, 0);
+const all = [];
+(function walk(n) { all.push(n); n.children.forEach(walk); })(root);
+
+function mix(hex, t) {
+  const h = hex.replace('#', ''), v = [0, 2, 4].map(i => parseInt(h.substr(i, 2), 16));
+  return '#' + v.map(c => Math.round(c + (255 - c) * t).toString(16).padStart(2, '0')).join('');
+}
+// couleur d'un noeud selon la vue courante : les enfants directs de la vue ont chacun leur teinte,
+// les niveaux plus profonds reprennent la teinte du parent en plus clair
+function colorOf(n, f) {
+  let c1 = n; while (c1.depth > f.depth + 1) c1 = c1.parent;
+  const base = PALETTE[f.children.indexOf(c1) % PALETTE.length];
+  const d = n.depth - f.depth;
+  if (d <= 1) return base;
+  const j = n.parent.children.indexOf(n);
+  return mix(base, 0.16 + 0.11 * (j % 3));
+}
+function arcPath(a0, a1, r0, r1) {
+  if (a1 - a0 < 1e-4 || r1 - r0 < 0.5) return '';
+  if (a1 - a0 > TAU - 1e-4) a1 = a0 + TAU - 1e-4;
+  const P = (a, r) => [r * Math.sin(a), -r * Math.cos(a)];
+  const lg = (a1 - a0) > Math.PI ? 1 : 0;
+  const A = P(a0, r1), B = P(a1, r1), C = P(a1, r0), D = P(a0, r0);
+  return `M${A[0]},${A[1]}A${r1},${r1} 0 ${lg} 1 ${B[0]},${B[1]}L${C[0]},${C[1]}A${r0},${r0} 0 ${lg} 0 ${D[0]},${D[1]}Z`;
+}
+function target(n, f, rings) {
+  const span = f.x1 - f.x0, cl = v => Math.max(0, Math.min(1, v));
+  const a0 = cl((n.x0 - f.x0) / span) * TAU, a1 = cl((n.x1 - f.x0) / span) * TAU;
+  const d = n.depth - f.depth, rad = j => HOLE + (R - HOLE) * Math.max(0, Math.min(rings, j)) / rings;
+  const vis = d >= 1 && d <= rings && n.x0 >= f.x0 - 1e-9 && n.x1 <= f.x1 + 1e-9;
+  return {a0, a1, r0: rad(d - 1), r1: rad(d), op: vis ? 1 : 0, vis};
+}
+
+const gArcs = document.getElementById('arcs'), gLbl = document.getElementById('lbls');
+const tip = document.getElementById('tip'), wrap = document.getElementById('wrap');
+all.forEach(n => {
+  n.cur = {a0: 0, a1: 0, r0: HOLE, r1: HOLE, op: 0};
+  const p = document.createElementNS(NS, 'path');
+  p.setAttribute('class', 'arc' + (n.children.length ? '' : ' leaf'));
+  p.style.opacity = 0; p.style.pointerEvents = 'none';
+  n.el = p; gArcs.appendChild(p);
+  p.addEventListener('click', () => { if (n.children.length) go(n, 650); });
+  p.addEventListener('mousemove', e => showTip(n, e));
+  p.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
+});
+function showTip(n, e) {
+  let h = `<b>${esc(n.name)}</b><br>${eur(n.value)}<br>${pct(n.value / root.value)} du total`;
+  if (n.parent && n.parent !== root) h += `<br>${pct(n.value / n.parent.value)} de ${esc(n.parent.name)}`;
+  tip.innerHTML = h; tip.style.display = 'block';
+  const b = wrap.getBoundingClientRect();
+  let x = e.clientX - b.left + 16, y = e.clientY - b.top + 14;
+  if (x + tip.offsetWidth > b.width - 4) x = e.clientX - b.left - tip.offsetWidth - 16;
+  if (y + tip.offsetHeight > b.height - 4) y = e.clientY - b.top - tip.offsetHeight - 14;
+  tip.style.left = Math.max(2, x) + 'px'; tip.style.top = Math.max(2, y) + 'px';
+}
+
+let focus = root, rings = 2, anim = null;
+function setCenter() {
+  const t1 = document.getElementById('t1'), t2 = document.getElementById('t2'), t3 = document.getElementById('t3');
+  const nm = focus === root ? 'Encours total' : focus.name;
+  t1.textContent = nm.length > 22 ? nm.slice(0, 21) + '…' : nm;
+  t2.textContent = eur(focus.value);
+  t3.textContent = focus === root ? '' : pct(focus.value / root.value) + ' du total';
+  const hole = document.getElementById('hole');
+  hole.style.cursor = focus === root ? 'default' : 'pointer';
+}
+document.getElementById('hole').addEventListener('click', () => { if (focus.parent) go(focus.parent, 650); });
+['t1','t2','t3'].forEach(id => document.getElementById(id).style.pointerEvents = 'none');
+
+function labels() {
+  gLbl.innerHTML = '';
+  let k = 0;
+  all.forEach(n => {
+    if (!n.t.vis) return;
+    const c = n.cur, am = (c.a0 + c.a1) / 2, rm = (c.r0 + c.r1) / 2;
+    const arcLen = rm * (c.a1 - c.a0), thick = c.r1 - c.r0, d = n.depth - focus.depth;
+    const fs = Math.max(11, Math.min(14.5, thick * 0.3));
+    if (thick < fs + 8) return;
+    const cw = fs * 0.6, maxCh = Math.floor((arcLen - 10) / cw), minTrunc = d === 1 ? 7 : 14;
+    const share = pct(n.value / focus.value);
+    let txt = n.name + '  ' + share;
+    if (txt.length > maxCh) txt = n.name;
+    if (txt.length > maxCh) { if (maxCh < minTrunc || (d > 1 && n.children.length)) return; txt = n.name.slice(0, maxCh - 1) + '…'; }
+    const flip = Math.cos(am) < 0, id = 'pp' + (k++);
+    const P = (a, r) => [r * Math.sin(a), -r * Math.cos(a)];
+    const lg = (c.a1 - c.a0) > Math.PI ? 1 : 0;
+    const A = P(c.a0, rm), B = P(c.a1, rm);
+    const path = document.createElementNS(NS, 'path');
+    path.setAttribute('id', id);
+    path.setAttribute('d', flip ? `M${B[0]},${B[1]}A${rm},${rm} 0 ${lg} 0 ${A[0]},${A[1]}`
+                                : `M${A[0]},${A[1]}A${rm},${rm} 0 ${lg} 1 ${B[0]},${B[1]}`);
+    path.setAttribute('fill', 'none');
+    const t = document.createElementNS(NS, 'text');
+    t.setAttribute('class', 'lbl'); t.setAttribute('font-size', fs);
+    t.setAttribute('text-anchor', 'middle'); t.setAttribute('dy', '.35em');
+    const tp = document.createElementNS(NS, 'textPath');
+    tp.setAttribute('href', '#' + id);
+    tp.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#' + id);
+    tp.setAttribute('startOffset', '50%');
+    tp.textContent = txt;
+    t.appendChild(tp); gLbl.appendChild(path); gLbl.appendChild(t);
+  });
+}
+
+function go(f, dur) {
+  focus = f; rings = Math.max(1, Math.min(2, f.h));
+  gLbl.innerHTML = ''; tip.style.display = 'none'; setCenter();
+  all.forEach(n => {
+    n.t = target(n, f, rings); n.s = Object.assign({}, n.cur);
+    if (n.t.vis) n.el.style.fill = colorOf(n, f);
+    n.el.style.pointerEvents = n.t.vis ? 'auto' : 'none';
+  });
+  const t0 = performance.now();
+  cancelAnimationFrame(anim);
+  function step(now) {
+    const k = dur ? Math.min(1, (now - t0) / dur) : 1;
+    const e = k < .5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2;
+    all.forEach(n => {
+      const s = n.s, t = n.t, L = (a, b) => a + (b - a) * e;
+      const c = n.cur = {a0: L(s.a0, t.a0), a1: L(s.a1, t.a1), r0: L(s.r0, t.r0), r1: L(s.r1, t.r1), op: L(s.op, t.op)};
+      n.el.setAttribute('d', arcPath(c.a0, c.a1, c.r0, c.r1));
+      n.el.style.opacity = c.op;
+    });
+    if (k < 1) anim = requestAnimationFrame(step); else labels();
+  }
+  anim = requestAnimationFrame(step);
+}
+go(root, 900);
+</script>
+"""
+
+
+def build_sunburst_html(data: pd.DataFrame, path: list, root_label: str, height: int = 700) -> str:
+    """Page HTML autonome (SVG + JS, sans dependance externe) du Sunburst."""
+    import json
+    payload = json.dumps(_tree(data, path), ensure_ascii=False).replace("</", "<\\/")
+    label = json.dumps(root_label, ensure_ascii=False).replace("</", "<\\/")
+    return (SUNBURST_HTML.replace("__H__", str(height))
+            .replace("__DATA__", payload).replace("__LABEL__", label))
+
+
 def synthese_tab():
     import streamlit as st
-    import plotly.express as px
-    from charts import BLACK, ACCENT, GREEN, SLATE, TEXT, FONT
-
-    palette = [ACCENT, GREEN, "#7C8CDE", "#4FB3BF", SLATE, "#B084CC", "#5C8FB5", "#A3B8C8",
-               "#3E7C9C", "#8FA6B8"]
+    import streamlit.components.v1 as components
 
     st.markdown("Vue globale des **encours** d'un client, a partir de l'export de son portefeuille.")
     files = st.file_uploader("Export du portefeuille (Excel ou CSV), un fichier par client",
@@ -206,26 +416,7 @@ def synthese_tab():
     levels = ["Enveloppe", "Classe"] if order.startswith("Enveloppe") else ["Classe", "Enveloppe"]
     path = (["Client"] if (multi and scope == "Tous les clients") else []) + levels + ["Libelle"]
 
-    fig = px.sunburst(data, path=path, values="Valeur_actuelle", color=path[0],
-                      color_discrete_sequence=palette)
-    fig.update_traces(
-        insidetextorientation="radial",
-        marker=dict(line=dict(color=BLACK, width=1)),
-        textfont=dict(family=FONT, size=12),
-        hovertemplate=("<b>%{label}</b><br>%{value:,.0f} €<br>%{percentRoot:.1%} du total"
-                       "<br>%{percentParent:.1%} du niveau parent<extra></extra>"),
-    )
-    fig.update_layout(
-        title=dict(text="REPARTITION DE L'ENCOURS  (CLIQUE SUR UNE PART POUR ZOOMER)", x=0.0, xanchor="left",
-                   font=dict(color=ACCENT, size=13)),
-        paper_bgcolor=BLACK, plot_bgcolor=BLACK,
-        font=dict(family=FONT, color=TEXT, size=12),
-        margin=dict(l=10, r=10, t=50, b=10), height=640,
-        separators=", ",
-        hoverlabel=dict(bgcolor="#111418", bordercolor=ACCENT,
-                        font=dict(family=FONT, color="#FFFFFF", size=12)),
-    )
-    st.plotly_chart(fig, use_container_width=True)
+    components.html(build_sunburst_html(data, path, "Portefeuille", height=700), height=710)
 
     tbl = (data.groupby("Classe", as_index=False)
            .agg(Encours=("Valeur_actuelle", "sum"), PV=("Plus_value", "sum"))
