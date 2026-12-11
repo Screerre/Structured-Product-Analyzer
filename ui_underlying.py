@@ -46,6 +46,7 @@ def _cagr(levels) -> float | None:
     except Exception:
         return None
 
+
 # ==================================================================
 # Callbacks
 # ==================================================================
@@ -151,7 +152,7 @@ def underlying_form(prefix: str, default_vol: float = 0.20) -> dict:
 
         name = preset if preset != "Personnalise" else (ticker or "Sous-jacent")
         tkr_clean = str(ticker).strip()
-                mu_hist = (hist_annual_return(tkr_clean, LOOKBACKS[st.session_state[f"{prefix}_win"]])
+        mu_hist = (hist_annual_return(tkr_clean, LOOKBACKS[st.session_state[f"{prefix}_win"]])
                    if tkr_clean else None)
         return {"mode": "single", "ready": bool(tkr_clean), "name": name,
                 "ticker": ticker, "vol": float(vol), "mu_hist": mu_hist,
