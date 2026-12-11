@@ -33,6 +33,34 @@ def _init(key, default):
     return key
 
 
+def _cagr(levels) -> float | None:
+    """Rendement annualise (compose) d'une serie de niveaux indexee par dates."""
+    try:
+        lv = pd.Series(levels).dropna()
+        if len(lv) < 20:
+            return None
+        years = (lv.index[-1] - lv.index[0]).days / 365.25
+        if years < 0.25 or lv.iloc[0] <= 0:
+            return None
+        return float((lv.iloc[-1] / lv.iloc[0]) ** (1.0 / years) - 1.0)
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _hist_return_single(ticker: str, days: int) -> float | None:
+    """Rendement annualise historique d'un ticker (dividendes inclus) sur la fenetre."""
+    try:
+        import yfinance as yf
+        start = pd.Timestamp.today().normalize() - pd.Timedelta(days=int(days))
+        h = yf.Ticker(ticker).history(start=start, auto_adjust=True)
+        if h is None or len(h) == 0:
+            return None
+        return _cagr(h["Close"])
+    except Exception:
+        return None
+
+
 # ==================================================================
 # Callbacks
 # ==================================================================
@@ -99,8 +127,6 @@ def underlying_form(prefix: str, default_vol: float = 0.20) -> dict:
     mode = st.radio("Type de sous-jacent", ["Indice unique", "Panier construit"],
                     horizontal=True, key=f"{prefix}_mode")
 
-    st.caption("Dans un indice decrement, le prelevement REMPLACE le dividende. "
-               "Renseigne un decrement OU un dividende, jamais les deux.")
     d1, d2 = st.columns(2)
     _init(f"{prefix}_decpts", 0.0)
     _init(f"{prefix}_decrate", 0.0)
@@ -139,8 +165,11 @@ def underlying_form(prefix: str, default_vol: float = 0.20) -> dict:
                               disabled=(dec_pts > 0 or dec_rate > 0))
 
         name = preset if preset != "Personnalise" else (ticker or "Sous-jacent")
-        return {"mode": "single", "ready": bool(str(ticker).strip()), "name": name,
-                "ticker": ticker, "vol": float(vol),
+        tkr_clean = str(ticker).strip()
+        mu_hist = (_hist_return_single(tkr_clean, LOOKBACKS[st.session_state[f"{prefix}_win"]])
+                   if tkr_clean else None)
+        return {"mode": "single", "ready": bool(tkr_clean), "name": name,
+                "ticker": ticker, "vol": float(vol), "mu_hist": mu_hist,
                 "div": 0.0 if (dec_pts or dec_rate) else float(div),
                 "dec_pts": float(dec_pts), "dec_rate": float(dec_rate)}
 
@@ -223,7 +252,14 @@ def underlying_form(prefix: str, default_vol: float = 0.20) -> dict:
                    "la performance d'un indice reellement publie : les constituants "
                    "d'aujourd'hui ont ete selectionnes en connaissant le passe.")
 
+    rebal_y2 = REBAL[st.session_state[f"{prefix}_rebal"]]
+    try:
+        mu_hist = _cagr(reconstruct_index(res["closes"], w, rebalance=REBAL_PANDAS[rebal_y2]))
+    except Exception:
+        mu_hist = None
+
     return {"mode": "basket", "ready": True, "name": "Panier reconstruit",
+            "mu_hist": mu_hist,
             "ticker": ", ".join(res["tickers"]),
             "weights": w, "vols": res["vols"], "corr": res["corr"], "divs": res["divs"],
             "tickers": res["tickers"],
