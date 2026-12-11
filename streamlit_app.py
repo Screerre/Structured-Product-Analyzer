@@ -10,6 +10,7 @@ from analytics.probabilities import ProbabilityAnalyzer
 from market.data_provider import PRESET_TICKERS, correlation
 from ui_underlying import underlying_form, build_simulator, LOOKBACKS
 from brochure import brochure_uploader
+from synthese import synthese_tab
 from charts import (recall_chart, recall_compare_chart, outcomes_chart,
                     scenarios_chart, performance_chart, rolling_corr_chart)
 
@@ -132,8 +133,13 @@ def product_form(prefix: str, defaults: dict):
     usd = c13.checkbox("Step-down", key=f"{prefix}_usd")
     sd = field(c14, "Step-down (pts/an)", f"{prefix}_sd_pct", 5.0, step=0.5,
                disabled=not usd, min_value=0.0) / 100.0
+    init_state(f"{prefix}_kon", True)
+    kon = st.checkbox("Protection du capital", key=f"{prefix}_kon")
     kbar = field(st, "Barr. protection capital (%)", f"{prefix}_kbar_pct", 60.0, step=1.0,
-                 min_value=0.0) / 100.0
+                 disabled=not kon, min_value=0.0) / 100.0
+    if not kon:
+        kbar = 1.0
+        st.caption("Sans protection : toute baisse du sous-jacent a l'echeance est supportee par le porteur.")
 
     product = StructuredProduct(
         name=f"Autocall {name}", maturity_years=float(maturity),
@@ -161,7 +167,8 @@ def mc_error(p: float, n: int) -> float:
 # ============================================================
 # ONGLETS
 # ============================================================
-tab_one, tab_cmp, tab_corr = st.tabs(["Analyse d'un produit", "Comparer 2 produits", "Correlation"])
+tab_one, tab_cmp, tab_corr, tab_syn = st.tabs(
+    ["Analyse d'un produit", "Comparer 2 produits", "Correlation", "Synthese"])
 
 # ----- ONGLET 1 -----
 with tab_one:
@@ -329,3 +336,7 @@ with tab_corr:
                 st.warning(info)
         else:
             st.warning("Renseigne les deux tickers.")
+
+# ----- ONGLET 4 : SYNTHESE -----
+with tab_syn:
+    synthese_tab()
