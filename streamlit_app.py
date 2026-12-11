@@ -227,9 +227,6 @@ tab_one, tab_cmp, tab_corr = st.tabs(["Analyse d'un produit", "Comparer 2 produi
 # ----- ONGLET 1 -----
 with tab_one:
     n_sims = N_SIMS
-    fix_seed = st.checkbox("Graine fixe", value=True, key="single_seed_on",
-                           help="Resultats reproductibles, necessaire pour tracer "
-                                "un devoir de conseil.")
     drift = expected_return("single")
 
     prod, spec, r, spot, name = product_form("S", dict(title="Produit", vol=0.20, maturity=8.0,
@@ -240,7 +237,7 @@ with tab_one:
     elif st.button("Lancer l'analyse", type="primary", key="run_single"):
         with st.spinner("Simulation..."):
             cal, res, stats = run_product(prod, spec, r, spot, int(n_sims),
-                                          seed=42 if fix_seed else None, drift=drift)
+                                          seed=42, drift=drift)
         an = ProbabilityAnalyzer()
         n = int(n_sims)
 
@@ -261,7 +258,7 @@ with tab_one:
             c2[1].metric("Rendt annualise", f"{stats['ann_return_mean']*100:+.2f}%")
             c2[2].metric("Pire 5% payoff", f"{stats['p5_payoff']:.3f}")
 
-               with s2:
+        with s2:
             st.markdown("**Probabilite de rappel cumulee**")
             df = an.per_date_table(res, start_date=prod.start_date)
             cols = [c for c in ["Echeance", "Date", "Rappel cumule"] if c in df.columns]
@@ -270,7 +267,6 @@ with tab_one:
                          height=min(560, 40 + 35 * len(df)))
             st.download_button("CSV", df.to_csv(index=False).encode("utf-8"),
                                "probas.csv", "text/csv")
-            
         with s3:
             show_fig(mc_figure(cal, res, prod, spot))
 
