@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from market.data_provider import PRESET_TICKERS, fetch_market_data, hist_annual_return
+from market.data_provider import PRESET_TICKERS, fetch_market_data
 from market.basket_data import fetch_basket, reconstruct_index, basket_vol
 from simulation.montecarlo import MarketSimulator
 from simulation.basket import BasketSimulator
@@ -31,20 +31,6 @@ def _init(key, default):
     if key not in st.session_state:
         st.session_state[key] = default
     return key
-
-
-def _cagr(levels) -> float | None:
-    """Rendement annualise (compose) d'une serie de niveaux indexee par dates."""
-    try:
-        lv = pd.Series(levels).dropna()
-        if len(lv) < 20:
-            return None
-        years = (lv.index[-1] - lv.index[0]).days / 365.25
-        if years < 0.25 or lv.iloc[0] <= 0:
-            return None
-        return float((lv.iloc[-1] / lv.iloc[0]) ** (1.0 / years) - 1.0)
-    except Exception:
-        return None
 
 
 # ==================================================================
@@ -151,19 +137,12 @@ def underlying_form(prefix: str, default_vol: float = 0.20) -> dict:
                               disabled=(dec_pts > 0 or dec_rate > 0))
 
         name = preset if preset != "Personnalise" else (ticker or "Sous-jacent")
-        tkr_clean = str(ticker).strip()
-        mu_hist = (hist_annual_return(tkr_clean, LOOKBACKS[st.session_state[f"{prefix}_win"]])
-                   if tkr_clean else None)
-        return {"mode": "single", "ready": bool(tkr_clean), "name": name,
-                "ticker": ticker, "vol": float(vol), "mu_hist": mu_hist,
+        return {"mode": "single", "ready": bool(str(ticker).strip()), "name": name,
+                "ticker": ticker, "vol": float(vol),
                 "div": 0.0 if (dec_pts or dec_rate) else float(div),
                 "dec_pts": float(dec_pts), "dec_rate": float(dec_rate)}
 
     # ---------------- Mode 2 : panier ----------------
-    st.caption("Reconstitue un indice a partir de plusieurs lignes. Utile quand l'indice "
-               "du produit n'est pas cotable, ce qui est le cas de tous les indices sur "
-               "mesure construits pour un emetteur.")
-
     _init(f"{prefix}_basket_df", pd.DataFrame({
         "Ticker": ["ASML.AS", "MC.PA", "NVDA", "JPM"],
         "Poids (%)": [25.0, 25.0, 25.0, 25.0],
@@ -238,14 +217,7 @@ def underlying_form(prefix: str, default_vol: float = 0.20) -> dict:
                    "la performance d'un indice reellement publie : les constituants "
                    "d'aujourd'hui ont ete selectionnes en connaissant le passe.")
 
-    rebal_y2 = REBAL[st.session_state[f"{prefix}_rebal"]]
-    try:
-        mu_hist = _cagr(reconstruct_index(res["closes"], w, rebalance=REBAL_PANDAS[rebal_y2]))
-    except Exception:
-        mu_hist = None
-
     return {"mode": "basket", "ready": True, "name": "Panier reconstruit",
-            "mu_hist": mu_hist,
             "ticker": ", ".join(res["tickers"]),
             "weights": w, "vols": res["vols"], "corr": res["corr"], "divs": res["divs"],
             "tickers": res["tickers"],
