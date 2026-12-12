@@ -1,7 +1,7 @@
 import streamlit as st
 import numpy as np
 import pandas as pd
-from datetime import date, timedelta
+from datetime import date
 
 from core.product import StructuredProduct, Underlying, Coupon, Autocall, CapitalProtection
 from core.calendar import CalendarBuilder, FREQ_LABEL, FREQ_STEP
@@ -11,7 +11,6 @@ from market.data_provider import PRESET_TICKERS, correlation
 from ui_underlying import underlying_form, build_simulator, LOOKBACKS
 from brochure import brochure_uploader
 from synthese import synthese_tab
-from pdf_report import generate_pdf, DEFAULT_BRAND
 from charts import (recall_chart, recall_compare_chart, outcomes_chart,
                     scenarios_chart, performance_chart, rolling_corr_chart)
 
@@ -72,90 +71,6 @@ def outcome_shares(res):
     stt = np.array([str(s) for s in res["status"]])
     return (float((stt == "autocall").mean()), float((stt == "maturity").mean()),
             float((stt == "loss").mean()))
-
-
-# ==================================================================
-# Rapport PDF
-# ==================================================================
-NATURE_COURT = {"conditional": "Phoenix, coupon conditionnel",
-                "accrued": "Athena, coupon capitalisé",
-                "guaranteed": "Coupon garanti"}
-
-
-def pdf_branding():
-    """Champs du cabinet (nom, ORIAS, couleur, logo). A placer AVANT le bouton d'analyse."""
-    with st.expander("Rapport PDF : personnalisation (cabinet, logo, couleur)"):
-        c1, c2 = st.columns(2)
-        cab = c1.text_input("Nom du cabinet", key="pdf_cab")
-        ori = c2.text_input("N° ORIAS", key="pdf_orias")
-        c3, c4 = st.columns(2)
-        cli = c3.text_input("Client (facultatif)", key="pdf_client")
-        init_state("pdf_color", DEFAULT_BRAND)
-        col = c4.color_picker("Couleur du cabinet", key="pdf_color")
-        logo = st.file_uploader("Logo du cabinet (PNG ou JPG, facultatif)", type=["png", "jpg", "jpeg"],
-                                key="pdf_logo")
-        st.caption("Ces informations ne sont pas conservées : elles sont à ressaisir à chaque session.")
-    return {"cabinet": cab, "orias": ori, "client": cli, "couleur": col,
-            "logo": logo.getvalue() if logo is not None else None}
-
-
-def build_pdf_data(prod, spec, r, spot, drift, cal, res, stats, n, prefix="S"):
-    """Rassemble les resultats et les parametres du formulaire dans le dict attendu par generate_pdf."""
-    ss = st.session_state
-    start = date.fromisoformat(prod.start_date)
-    times = np.asarray(cal.times, dtype=float)
-    prob_recall = np.asarray(res["prob_recall"], dtype=float)
-    cum = np.cumsum(prob_recall) * 100
-    dates = [(float(t), (start + timedelta(days=int(round(t * 365.25)))).strftime("%d/%m/%Y"), float(c))
-             for t, c in zip(times, cum)]
-
-    def pct(v, nd=2):
-        return f"{float(v):.{nd}f}".replace(".", ",") + "\u00a0%"
-
-    nat = ss.get(f"{prefix}_cnat", "conditional")
-    kon = bool(ss.get(f"{prefix}_kon", True))
-    usd = bool(ss.get(f"{prefix}_usd", False))
-    carac = [("Nature du coupon", NATURE_LABEL.get(nat, nat).split(" (")[0]),
-             ("Coupon annuel", pct(ss.get(f"{prefix}_cr_pct", 0.0))),
-             ("Constatation", FREQ_LABEL[ss.get(f"{prefix}_freq")] if ss.get(f"{prefix}_freq") in FREQ_LABEL else "")]
-    if nat == "conditional":
-        carac += [("Barrière de coupon", pct(ss.get(f"{prefix}_cbar_pct", 0.0), 0)),
-                  ("Effet mémoire", "Oui" if ss.get(f"{prefix}_cmem", True) else "Non")]
-    carac += [("Barrière de rappel", pct(ss.get(f"{prefix}_abar_pct", 100.0), 0)),
-              ("Première constatation de rappel", f"{float(ss.get(f'{prefix}_fc', 1.0)):.2f} an".replace(".", ",")),
-              ("Step-down", (f"{float(ss.get(f'{prefix}_sd_pct', 0.0)):.1f} pts par an".replace(".", ",")
-                             if usd else "Non")),
-              ("Protection du capital",
-               (f"Oui, barrière à {float(ss.get(f'{prefix}_kbar_pct', 60.0)):.0f}\u00a0%" if kon else "Non")),
-              ("Niveau initial", f"{float(spot):.2f}".replace(".", ","))]
-
-    dec_pts, dec_rate = float(spec.get("dec_pts", 0.0) or 0.0), float(spec.get("dec_rate", 0.0) or 0.0)
-    if spec.get("mode") == "basket":
-        modele = ("Le panier est simulé par des mouvements browniens géométriques corrélés "
-                  "(décomposition de Cholesky), avec volatilités constantes.")
-    else:
-        modele = "Le sous-jacent suit un mouvement brownien géométrique à volatilité constante."
-    if dec_pts > 0:
-        modele += f" Décrément de {dec_pts:.2f} point(s) d'indice par an.".replace(".", ",")
-    elif dec_rate > 0:
-        modele += f" Décrément de {dec_rate * 100:.2f} % par an.".replace(".", ",")
-    elif spec.get("div"):
-        modele += f" Dividende continu de {float(spec['div']) * 100:.2f} %.".replace(".", ",")
-
-    return {
-        "titre": prod.name, "sous_jacent": spec.get("name") or "Sous-jacent", "ticker": spec.get("ticker", ""),
-        "maturite": float(prod.maturity_years), "date_lancement": start, "spot": float(spot),
-        "coupon_annuel": float(ss.get(f"{prefix}_cr_pct", 0.0)) / 100.0,
-        "nature_coupon_court": NATURE_COURT.get(nat, ""),
-        "barriere_rappel": float(prod.autocall.barrier), "barriere_capital": float(prod.capital.barrier),
-        "protection": kon, "stats": stats, "n_sims": int(n), "times": times, "paths": res["paths"],
-        "prob_recall": prob_recall, "barrier_path": res.get("barrier_path"),
-        "shares": outcome_shares(res), "caracteristiques": carac, "dates": dates,
-        "hypotheses": {"modele": modele, "r": float(r), "prime": PRIME_RISQUE, "mu": float(drift),
-                       "vol": float(spec.get("vol", 0.0)),
-                       "vol_source": "Volatilité calibrée sur l'historique de cours ou saisie par l'utilisateur.",
-                       "source_data": "Yahoo Finance"},
-    }
 
 
 # ==================================================================
@@ -262,7 +177,6 @@ with tab_one:
     prod, spec, r, spot, name = product_form("S", dict(title="Produit", vol=0.20, maturity=8.0,
                                                        coupon=0.06, stepdown=True))
     drift = expected_return(r)
-    brand = pdf_branding()
 
     if not spec.get("ready", True):
         st.warning("Calibre d'abord le sous-jacent.")
@@ -272,13 +186,6 @@ with tab_one:
                                           seed=42, drift=drift)
         an = ProbabilityAnalyzer()
         n = int(n_sims)
-
-        pdf_bytes, pdf_err = None, None
-        try:
-            pdf_bytes = generate_pdf(build_pdf_data(prod, spec, r, spot, drift, cal, res, stats, n),
-                                     brand)
-        except Exception as e:  # le PDF ne doit jamais empecher l'affichage de l'analyse
-            pdf_err = e
 
         s1, s2, s3 = st.tabs(["Synthèse", "Probas par date", "Graphiques"])
         with s1:
@@ -296,18 +203,6 @@ with tab_one:
             c2[1].metric("Rendt annualisé", f"{stats['ann_return_mean']*100:+.2f}%")
             c2[2].metric("Pire 5% payoff", f"{stats['p5_payoff']:.3f}")
 
-            st.divider()
-            if pdf_bytes is not None:
-                _fname = "analyse_" + "".join(ch if ch.isalnum() else "_" for ch in str(name)).strip("_") + ".pdf"
-                _kw = dict(label="Télécharger le rapport PDF", data=pdf_bytes, file_name=_fname,
-                           mime="application/pdf", type="primary", key="dl_pdf")
-                try:
-                    # on_click="ignore" : le clic ne relance pas la page, les resultats restent affiches
-                    st.download_button(on_click="ignore", **_kw)
-                except TypeError:
-                    st.download_button(**_kw)
-            else:
-                st.warning(f"Le rapport PDF n'a pas pu être généré : {pdf_err}")
 
         with s2:
             st.markdown("**Probabilité de rappel cumulée**")
