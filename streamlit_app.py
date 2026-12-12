@@ -193,8 +193,12 @@ def product_form(prefix: str, defaults: dict):
     if usd:
         sd = field(c14, "Step-down (pts/an)", f"{prefix}_sd_pct", 5.0, step=0.5,
                    min_value=0.0) / 100.0
+        init_state(f"{prefix}_sdp", False)
+        sdp = st.checkbox("Baisse par paliers annuels (sinon progressive à chaque constatation)",
+                          key=f"{prefix}_sdp")
     else:
         sd = float(keep(f"{prefix}_sd_pct", 5.0)) / 100.0
+        sdp = bool(keep(f"{prefix}_sdp", False))
     init_state(f"{prefix}_kon", True)
     kon = st.checkbox("Protection du capital", key=f"{prefix}_kon")
     if kon:
@@ -205,13 +209,34 @@ def product_form(prefix: str, defaults: dict):
         kbar = 1.0
         st.caption("Sans protection : toute baisse du sous-jacent à l'échéance est supportée par le porteur.")
 
+    # Barriere de versement du gain a l'echeance (Athena) : distincte de la barriere de perte
+    gain_bar = None
+    if kon and cnat == "accrued":
+        init_state(f"{prefix}_gon", False)
+        gon = st.checkbox("Barrière de gain distincte de la barrière de perte", key=f"{prefix}_gon")
+        if gon:
+            gbar = field(st, "Barr. versement du gain à l'échéance (%)", f"{prefix}_gbar_pct", 100.0,
+                         step=1.0, min_value=0.0) / 100.0
+            if gbar < kbar:
+                st.caption(f"Cette barrière est ramenée à {kbar * 100:g} %, le gain ne peut pas commencer "
+                           f"sous la barrière de perte.")
+            else:
+                gain_bar = gbar
+                st.caption(f"À l'échéance : sous {kbar * 100:g} % perte en capital ; entre {kbar * 100:g} % et "
+                           f"{gbar * 100:g} % capital rendu sans gain ; à partir de {gbar * 100:g} % capital + gain.")
+        else:
+            keep(f"{prefix}_gbar_pct", 100.0)
+    else:
+        keep(f"{prefix}_gon", False)
+        keep(f"{prefix}_gbar_pct", 100.0)
+
     product = StructuredProduct(
         name=f"Autocall {name}", maturity_years=float(maturity),
         underlying=Underlying(name, spec.get("ticker", ""), spot),
         frequency=frequency, start_date=start.isoformat(),
         coupon=Coupon(crate_period, cbar, cmem, cnat),
-        autocall=Autocall(True, abar, fcall, sd if usd else 0.0),
-        capital=CapitalProtection(kbar, True),
+        autocall=Autocall(True, abar, fcall, sd if usd else 0.0, bool(usd and sdp)),
+        capital=CapitalProtection(kbar, True, gain_bar),
     )
     return product, spec, r, spot, name
 
