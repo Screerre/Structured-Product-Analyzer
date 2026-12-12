@@ -116,10 +116,13 @@ class ProductEngine:
             # ---------------- AUTOCALL ----------------
             if ev.is_autocall:
                 elapsed = t - first_call
-                if getattr(auto, "step_plateau", False):
-                    # Paliers annuels : la barriere ne change qu'aux anniversaires de la 1re constatation
-                    elapsed = float(np.floor(max(elapsed, 0.0) + 1e-6))
-                bar = max(auto.barrier - auto.step_down * elapsed, 0.0)
+                period = float(getattr(auto, "step_period_years", 0.0) or 0.0)
+                if period > 0:
+                    # Paliers : la barriere perd `step_down` points a chaque periode ecoulee
+                    n_steps = float(np.floor(max(elapsed, 0.0) / period + 1e-6))
+                    bar = max(auto.barrier - auto.step_down * n_steps, 0.0)
+                else:
+                    bar = max(auto.barrier - auto.step_down * elapsed, 0.0)
                 barrier_path[k] = bar
                 called = alive & (w >= bar)
                 prob_recall[k] = called.mean()
