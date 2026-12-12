@@ -19,6 +19,10 @@ st.title("Autocall Analyzer")
 
 PRESET_KEYS = list(PRESET_TICKERS.keys())
 
+# Periodicite du step-down : la barriere de rappel perd X points a chaque periode
+SD_PERIODS = {"Chaque mois": 1 / 12, "Chaque trimestre": 0.25, "Chaque semestre": 0.5, "Chaque année": 1.0}
+SD_DEFAULT = "Chaque année"
+
 NATURES = ["conditional", "accrued", "guaranteed"]
 NATURE_LABEL = {
     "conditional": "Phoenix (coupon conditionnel en cours de vie)",
@@ -191,14 +195,18 @@ def product_form(prefix: str, defaults: dict):
     init_state(f"{prefix}_usd", bool(defaults["stepdown"]))
     usd = c13.checkbox("Step-down", key=f"{prefix}_usd")
     if usd:
-        sd = field(c14, "Step-down (pts/an)", f"{prefix}_sd_pct", 5.0, step=0.5,
+        sd = field(c14, "Step-down (points par palier)", f"{prefix}_sd_pct", 5.0, step=0.5,
                    min_value=0.0) / 100.0
-        init_state(f"{prefix}_sdp", False)
-        sdp = st.checkbox("Baisse par paliers annuels (sinon progressive à chaque constatation)",
-                          key=f"{prefix}_sdp")
+        init_state(f"{prefix}_sdper", SD_DEFAULT)
+        sd_label = st.selectbox("Périodicité du step-down", list(SD_PERIODS.keys()), key=f"{prefix}_sdper",
+                                help="Fréquence à laquelle la barrière de rappel baisse du montant ci-dessus.")
+        sd_period = SD_PERIODS[sd_label]
+        st.caption(f"La barrière de rappel perd {sd * 100:g} points {sd_label.lower()}, "
+                   f"soit {sd * 100 / sd_period:g} points par an.")
     else:
         sd = float(keep(f"{prefix}_sd_pct", 5.0)) / 100.0
-        sdp = bool(keep(f"{prefix}_sdp", False))
+        keep(f"{prefix}_sdper", SD_DEFAULT)
+        sd_period = 0.0
     init_state(f"{prefix}_kon", True)
     kon = st.checkbox("Protection du capital", key=f"{prefix}_kon")
     if kon:
@@ -235,7 +243,7 @@ def product_form(prefix: str, defaults: dict):
         underlying=Underlying(name, spec.get("ticker", ""), spot),
         frequency=frequency, start_date=start.isoformat(),
         coupon=Coupon(crate_period, cbar, cmem, cnat),
-        autocall=Autocall(True, abar, fcall, sd if usd else 0.0, bool(usd and sdp)),
+        autocall=Autocall(True, abar, fcall, sd if usd else 0.0, sd_period if usd else 0.0),
         capital=CapitalProtection(kbar, True, gain_bar),
     )
     return product, spec, r, spot, name
