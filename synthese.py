@@ -1,7 +1,13 @@
 """Onglet Synthese : lecture d'un export de portefeuille (Excel ou CSV) et vue globale des encours.
 
 Tout est lu localement dans l'application : aucune donnee client n'est envoyee a un service externe.
+
+Le lecteur reconnait les colonnes par leur SENS, pas par un nom exact : synonymes, fautes de frappe,
+colonnes en plus ou en moins, en-tete qui ne commence pas a la premiere ligne, plusieurs feuilles,
+nombres ecrits « 1 234,56 € » ou « 1.234,56 ». Le CGP peut corriger une association dans l'interface.
 """
+import csv
+import difflib
 import io
 import re
 import unicodedata
@@ -9,19 +15,43 @@ import unicodedata
 import numpy as np
 import pandas as pd
 
-# Noms de colonnes acceptes (compares apres normalisation : minuscules, sans accents ni ponctuation)
+# Synonymes acceptes (compares apres normalisation : minuscules, sans accents ni ponctuation)
 SYN = {
-    "enveloppe": {"enveloppe", "poche", "contrat", "compte"},
-    "isin": {"isin"},
-    "libelle": {"libelle", "libele", "support", "designation", "nom"},
-    "classe": {"classedactifs", "classedactif", "classe", "assetclass"},
-    "type": {"typedesupport", "typesupport", "type"},
-    "quantite": {"quantite", "nombre", "nbparts", "nombredeparts"},
-    "pru": {"prixdachatpru", "prixdachat", "pru", "prixderevient"},
-    "cours": {"coursactuel", "cours", "prixactuel"},
-    "val_achat": {"valeurdachat", "montantinvesti"},
-    "val_act": {"valeuractuelle", "valorisation", "encours", "valeurdemarche"},
+    "enveloppe": {"enveloppe", "poche", "contrat", "compte", "typedenveloppe", "cadre", "cadrefiscal",
+                  "nomducontrat", "enveloppefiscale"},
+    "isin": {"isin", "codeisin", "isincode"},
+    "libelle": {"libelle", "libele", "support", "designation", "nom", "intitule", "nomdusupport", "titre",
+                "ligne", "actif", "nomduproduit", "produit", "fonds", "instrument", "libelledusupport",
+                "nomdelactif", "designationdusupport"},
+    "classe": {"classedactifs", "classedactif", "classe", "assetclass", "categorie", "famille", "typedactif",
+               "classification", "categoriedactif", "classedactifsmorningstar", "typeactif"},
+    "type": {"typedesupport", "typesupport", "type", "naturedusupport", "naturesupport", "nature"},
+    "quantite": {"quantite", "qte", "nombre", "nbparts", "nombredeparts", "nbtitres", "nombredetitres",
+                 "quantitedetitres", "parts", "nbre", "nbdeparts", "quantites"},
+    "pru": {"prixdachatpru", "prixdachat", "pru", "prixderevient", "pmp", "prixmoyen", "prixderevientunitaire",
+            "coursdachat", "coursmoyen", "prixmoyenpondere", "prixmoyendachat", "prixrevient",
+            "prixderevientmoyen", "pamp"},
+    "cours": {"coursactuel", "cours", "prixactuel", "derniercours", "coursdecloture", "cotation",
+              "valeurliquidative", "vl", "derniervl", "coursdemarche", "prixdemarche", "dernierecotation"},
+    "val_achat": {"valeurdachat", "montantinvesti", "capitalinvesti", "investi", "coutdacquisition",
+                  "coutderevient", "valeurdacquisition", "prixderevienttotal", "valeurderevient",
+                  "montantdachat", "totalinvesti"},
+    "val_act": {"valeuractuelle", "valorisation", "encours", "valeurdemarche", "valeurdelaposition",
+                "valeurmarche", "montantactuel", "capitalactuel", "encoursactuel", "valeurtotale",
+                "valorisationeur", "valeurdeposition", "valeuractuelleeur", "montantvalorise"},
+    "pv": {"valueeur", "plusvalue", "plusvalueeur", "pvlatente", "plusoumoinsvalue", "gainperte",
+           "plusvaluelatente", "plusmoinsvalue"},
 }
+REQUIRED_VALUE = ("val_act", "cours", "pv")     # au moins une colonne de valeur
+NONE = "__none__"                                # surcharge manuelle : colonne non utilisee
+FIELD_LABEL = {
+    "libelle": "Libellé du support", "val_act": "Valeur actuelle", "cours": "Cours actuel",
+    "quantite": "Quantité", "val_achat": "Valeur d'achat", "pru": "Prix d'achat (PRU)",
+    "enveloppe": "Enveloppe", "classe": "Classe d'actifs", "isin": "ISIN",
+}
+_ISIN_RE = re.compile(r"^[A-Z]{2}[A-Z0-9]{9}[0-9]$")
+_TOTAL_RE = re.compile(r"^(soustotal|total$|total(general|portefeuille|enveloppe|encours|contrat|compte|des|du)"
+                       r"|totaux)")
 
 
 def _norm(v) -> str:
@@ -29,11 +59,38 @@ def _norm(v) -> str:
     return re.sub(r"[^a-z0-9]", "", s)
 
 
+def _to_num(x):
+    """Nombre depuis une cellule : « 1 234,56 € », « (1 234) », « 12,5 % », « 1.234,56 », « -4 »."""
+    if x is None or (isinstance(x, float) and np.isnan(x)):
+        return np.nan
+    if isinstance(x, (int, float, np.integer, np.floating)):
+        return float(x)
+    t = str(x).strip()
+    if t == "" or t.lower() in {"nan", "none", "n/a", "na", "nd", "n.d.", "-", "--", "#ref!", "#n/a"}:
+        return np.nan
+    neg = t.startswith("(") and t.endswith(")")
+    t = re.sub(r"[\s  €$£%]", "", t.strip("()"))
+    if t.endswith("-"):
+        neg, t = True, t[:-1]
+    if "," in t and "." in t:                   # le dernier separateur est la virgule decimale
+        dec = "," if t.rfind(",") > t.rfind(".") else "."
+        thou = "." if dec == "," else ","
+        t = t.replace(thou, "").replace(dec, ".")
+    elif t.count(",") > 1:                      # 1,234,567 : separateur de milliers
+        t = t.replace(",", "")
+    elif "," in t:
+        t = t.replace(",", ".")
+    elif t.count(".") > 1:                      # 1.234.567
+        t = t.replace(".", "")
+    try:
+        v = float(t)
+    except ValueError:
+        return np.nan
+    return -v if neg else v
+
+
 def _num(s: pd.Series) -> pd.Series:
-    t = (s.astype(str)
-         .str.replace(r"[\s  €]", "", regex=True)
-         .str.replace(",", ".", regex=False))
-    return pd.to_numeric(t, errors="coerce")
+    return s.map(_to_num).astype(float)
 
 
 def _nan_series(index) -> pd.Series:
@@ -45,76 +102,188 @@ def _text(out: pd.DataFrame, key: str, default: str) -> pd.Series:
         return pd.Series(default, index=out.index)
     s = out[key]
     s = s.where(s.notna(), default).astype(str).str.strip()
-    return s.where(s != "", default)
+    return s.where(~s.str.lower().isin(["", "nan", "none"]), default)
 
 
-def _find_header(raw: pd.DataFrame, limit: int = 40):
-    for i in range(min(len(raw), limit)):
-        norms = {_norm(v) for v in raw.iloc[i].tolist() if pd.notna(v)}
-        if (norms & SYN["libelle"]) and (norms & (SYN["val_act"] | SYN["cours"])):
-            return i
-    return None
+# ------------------------------------------------------------------
+# Reconnaissance des colonnes
+# ------------------------------------------------------------------
+_ALL_SYN = [(f, s) for f, ss in SYN.items() for s in ss]
 
 
-def _read_raw(name: str, data: bytes) -> pd.DataFrame:
-    if name.lower().endswith(".csv"):
-        for enc in ("utf-8-sig", "latin-1"):
-            try:
-                raw = pd.read_csv(io.BytesIO(data), header=None, sep=None, engine="python",
-                                  encoding=enc, dtype=object)
-            except Exception:
-                continue
-            if _find_header(raw) is not None:
-                return raw
-        raise ValueError("colonnes « Libellé » et « Valeur actuelle » (ou « Cours actuel ») introuvables")
-    xls = pd.ExcelFile(io.BytesIO(data))
-    for sheet in xls.sheet_names:
-        raw = xls.parse(sheet, header=None, dtype=object)
-        if _find_header(raw) is not None:
-            return raw
-    raise ValueError("colonnes « Libellé » et « Valeur actuelle » (ou « Cours actuel ») introuvables")
+def _match_score(n: str):
+    """Meilleur (champ, score) pour un en-tete normalise, ou None."""
+    if not n:
+        return []
+    out = {}
+    for f, ss in SYN.items():
+        best = 0.0
+        for s in ss:
+            if n == s:
+                sc = 1.0
+            elif len(s) >= 6 and s in n and len(n) <= len(s) + 14:
+                sc = 0.9
+            elif len(s) >= 5 and len(n) >= 5:
+                r = difflib.SequenceMatcher(None, n, s).ratio()
+                sc = r * 0.92 if r >= 0.86 else 0.0
+            else:
+                sc = 0.0
+            best = max(best, sc)
+        if best >= 0.78:
+            out[f] = best
+    return sorted(out.items(), key=lambda kv: -kv[1])
 
 
-def parse_portfolio(name: str, data: bytes):
-    """Retourne (DataFrame normalise, liste d'avertissements)."""
-    raw = _read_raw(name, data)
-    h = _find_header(raw)
-    cols = {}
-    for j, v in enumerate(raw.iloc[h].tolist()):
+def _assign(header_cells):
+    """Association champ -> indice de colonne, avec attribution gloutonne par meilleur score."""
+    cand = []
+    for j, v in enumerate(header_cells):
         n = _norm(v) if pd.notna(v) else ""
-        for key, syn in SYN.items():
-            if key not in cols and n in syn:
-                cols[key] = j
-                break
+        for f, sc in _match_score(n):
+            cand.append((sc, -j, f, j))
+    cand.sort(reverse=True)
+    assign, used = {}, set()
+    for sc, _, f, j in cand:
+        if f in assign or j in used:
+            continue
+        assign[f] = j
+        used.add(j)
+    return assign, sum(sc for sc, _, f, j in cand if assign.get(f) == j)
+
+
+def _valid(assign) -> bool:
+    return (("libelle" in assign) or ("isin" in assign)) and any(k in assign for k in REQUIRED_VALUE)
+
+
+def _best_header(raw: pd.DataFrame, limit: int = 60):
+    """Ligne d'en-tete : celle dont les cellules ressemblent le plus aux champs attendus."""
+    best = None
+    for i in range(min(len(raw), limit)):
+        cells = raw.iloc[i].tolist()
+        if sum(pd.notna(c) for c in cells) < 2:
+            continue
+        assign, total = _assign(cells)
+        if _valid(assign) and (best is None or total > best[0] + 1e-9):
+            best = (total, i, assign)
+    return None if best is None else (best[1], best[2])
+
+
+# ------------------------------------------------------------------
+# Lecture brute
+# ------------------------------------------------------------------
+def _read_csv_text(data: bytes) -> pd.DataFrame:
+    last = None
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            text = data.decode(enc)
+            break
+        except UnicodeDecodeError as e:
+            last = e
+    else:
+        raise ValueError(f"encodage du CSV illisible ({last})")
+    lines = [ln for ln in text.splitlines() if ln.strip()][:30]
+    delim = max([";", ",", "\t", "|"], key=lambda d: sum(ln.count(d) for ln in lines))
+    rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+    width = max((len(r) for r in rows), default=0)
+    rows = [[(c.strip() if c.strip() != "" else None) for c in r] + [None] * (width - len(r)) for r in rows]
+    return pd.DataFrame(rows, dtype=object)
+
+
+def _read_sheets(name: str, data: bytes):
+    """Liste de (nom_feuille, DataFrame brut) ; une seule entree pour un CSV."""
+    if name.lower().endswith(".csv"):
+        return [("", _read_csv_text(data))]
+    xls = pd.ExcelFile(io.BytesIO(data))
+    return [(sh, xls.parse(sh, header=None, dtype=object)) for sh in xls.sheet_names]
+
+
+def _is_title_row(row: pd.Series) -> bool:
+    vals = [v for v in row.tolist() if pd.notna(v) and str(v).strip() != ""]
+    return len(vals) == 1 and isinstance(vals[0], str) and np.isnan(_to_num(vals[0]))
+
+
+def _parse_sheet(raw, sheet, overrides, multi_sheet):
+    hb = _best_header(raw)
+    if hb is None:
+        return None
+    h, assign = hb
+    labels = [str(v).strip() if pd.notna(v) else "" for v in raw.iloc[h].tolist()]
+    detected = dict(assign)
+
+    for f, lab in (overrides or {}).items():                         # corrections manuelles
+        if lab == NONE:
+            assign.pop(f, None)
+        elif lab in labels:
+            j = labels.index(lab)
+            for g in [g for g, jj in assign.items() if jj == j and g != f]:
+                assign.pop(g)
+            assign[f] = j
 
     body = raw.iloc[h + 1:].reset_index(drop=True)
-    out = pd.DataFrame({k: body.iloc[:, j] for k, j in cols.items()})
-    warns = []
+    notes = []
+    if "isin" not in assign:                                          # colonne ISIN reconnue par son contenu
+        for j in range(body.shape[1]):
+            if j in assign.values():
+                continue
+            col = body.iloc[:, j].dropna().astype(str).str.strip()
+            if len(col) >= 3 and col.str.match(_ISIN_RE).mean() >= 0.5:
+                assign["isin"] = j
+                notes.append("colonne ISIN reconnue d'après son contenu.")
+                break
 
-    # On retire les lignes de titre (libelle vide) et de total / sous-total
+    titles = body.apply(_is_title_row, axis=1)
+    title_txt = pd.Series(
+        [next((str(v).strip() for v in r if pd.notna(v)), None) if t else None
+         for r, t in zip(body.itertuples(index=False, name=None), titles)], dtype=object).ffill()
+
+    out = pd.DataFrame({k: body.iloc[:, j] for k, j in assign.items()})
+    out["_title"] = titles.values
+    out["_titre"] = title_txt.values
+    if "libelle" not in out.columns:
+        out["libelle"] = out["isin"] if "isin" in out.columns else None
+        notes.append("pas de colonne de libellé : l'ISIN sert de libellé.")
+    else:
+        out["libelle"] = out["libelle"].where(out["libelle"].notna(), out.get("isin"))
+
     lib_norm = out["libelle"].astype(str).map(_norm)
-    keep = out["libelle"].notna() & ~lib_norm.str.match(r"^(soustotal|total$|totalgeneral|totalportefeuille|totalenveloppe)")
+    is_total = lib_norm.str.match(_TOTAL_RE)
+    keep = out["libelle"].notna() & ~is_total & ~out["_title"]
     out = out[keep].copy()
 
     q = _num(out["quantite"]) if "quantite" in out.columns else _nan_series(out.index)
     c = _num(out["cours"]) if "cours" in out.columns else _nan_series(out.index)
     p = _num(out["pru"]) if "pru" in out.columns else _nan_series(out.index)
     va = _num(out["val_act"]) if "val_act" in out.columns else _nan_series(out.index)
+    vachat = _num(out["val_achat"]) if "val_achat" in out.columns else _nan_series(out.index)
+    pv = _num(out["pv"]) if "pv" in out.columns else _nan_series(out.index)
+
+    calc = va.isna() & (q * c).notna()
     va = va.fillna(q * c)
+    if calc.any():
+        notes.append(f"valeur actuelle calculée (quantité × cours) pour {int(calc.sum())} ligne(s).")
     if "quantite" not in out.columns and "val_act" not in out.columns and va.isna().all() and c.notna().any():
         va = c.copy()
-        warns.append("pas de quantité ni de valeur actuelle : le cours actuel est utilisé comme valeur de la ligne.")
-    vachat = _num(out["val_achat"]) if "val_achat" in out.columns else _nan_series(out.index)
+        notes.append("pas de quantité ni de valeur actuelle : le cours actuel est utilisé comme valeur de la ligne.")
     vachat = vachat.fillna(q * p)
     if "quantite" not in out.columns and vachat.isna().all() and p.notna().any():
         vachat = p.copy()
+    va = va.fillna(vachat + pv)                                       # valeur d'achat + plus-value
+    vachat = vachat.fillna(va - pv)
+
+    if "enveloppe" in out.columns:
+        env = _text(out, "enveloppe", "")
+        env = env.where(env != "", out["_titre"].fillna(sheet or "Enveloppe unique") if titles.any()
+                        else (sheet or "Enveloppe unique"))
+    elif titles.any():
+        env = out["_titre"].fillna(sheet or "Enveloppe unique").astype(str).str.strip()
+    else:
+        env = pd.Series(sheet or "Enveloppe unique", index=out.index)
 
     isin = _text(out, "isin", "")
     isin = isin.where(~isin.str.lower().isin(["n/a", "nan", "none"]), "")
 
     res = pd.DataFrame({
-        "Client": re.sub(r"\.[A-Za-z0-9]+$", "", name),
-        "Enveloppe": _text(out, "enveloppe", "Enveloppe unique"),
+        "Enveloppe": env,
         "ISIN": isin,
         "Libellé": out["libelle"].astype(str).str.strip(),
         "Classe": _text(out, "classe", "Non classé"),
@@ -123,15 +292,50 @@ def parse_portfolio(name: str, data: bytes):
         "Valeur_actuelle": va,
     })
     res["Plus_value"] = res["Valeur_actuelle"] - res["Valeur_achat"]
-
     bad = res["Valeur_actuelle"].isna() | (res["Valeur_actuelle"] <= 0)
     if bad.any():
-        warns.append(f"{int(bad.sum())} ligne(s) ignorée(s) : valeur actuelle absente ou nulle.")
+        notes.append(f"{int(bad.sum())} ligne(s) ignorée(s) : valeur actuelle absente ou nulle.")
     res = res[~bad].reset_index(drop=True)
-    if res.empty:
+    if "classe" not in assign:
+        notes.append("colonne « Classe d'actifs » absente : toutes les lignes sont « Non classé ».")
+    return res, notes, {"labels": labels, "mapping": {f: labels[j] for f, j in assign.items()},
+                        "detected": {f: labels[j] for f, j in detected.items()}, "sheet": sheet}
+
+
+def parse_portfolio_ex(name: str, data: bytes, overrides=None):
+    """Retourne (DataFrame normalise, avertissements, infos sur les colonnes reconnues)."""
+    sheets = _read_sheets(name, data)
+    parts, warns, info, read = [], [], None, []
+    cand = [(sh, raw) for sh, raw in sheets if _best_header(raw) is not None]
+    for sh, raw in cand:
+        r = _parse_sheet(raw, sh, overrides, multi_sheet=len(cand) > 1)
+        if r is None:
+            continue
+        res, notes, inf = r
+        if len(res):
+            parts.append(res)
+            read.append(sh)
+        warns += [f"{sh} : {x}" if (sh and len(cand) > 1) else x for x in notes]
+        if info is None:
+            info = inf
+    if info is None:
+        raise ValueError("aucun en-tête reconnu : il faut au moins une colonne de libellé "
+                         "(Libellé, Support, Désignation...) et une colonne de valeur "
+                         "(Valeur actuelle, Valorisation, Cours...)")
+    if not parts:
         raise ValueError("aucune ligne exploitable")
-    if "classe" not in cols:
-        warns.append("colonne « Classe d'actifs » absente : toutes les lignes sont « Non classé ».")
+    res = pd.concat(parts, ignore_index=True)
+    res.insert(0, "Client", re.sub(r"\.[A-Za-z0-9]+$", "", name))
+    if len(read) > 1:
+        warns.insert(0, f"{len(read)} feuilles lues ({', '.join(read)}) : vérifie qu'aucune n'est un "
+                        f"récapitulatif des autres, sinon les encours seraient comptés deux fois.")
+    info["n_sheets"] = len(read)
+    return res, warns, info
+
+
+def parse_portfolio(name: str, data: bytes):
+    """Retourne (DataFrame normalise, liste d'avertissements)."""
+    res, warns, _ = parse_portfolio_ex(name, data)
     return res, warns
 
 
@@ -410,19 +614,42 @@ def synthese_tab():
     if not files:
         return
 
-    frames, notes = [], []
+    frames, notes, panels = [], [], []
     for f in files:
+        raw_bytes = f.getvalue()
+        fkey = f"{f.name}_{len(raw_bytes)}"
+        # corrections manuelles faites precedemment dans le tableau « Colonnes reconnues »
+        ov = {}
+        for fld in FIELD_LABEL:
+            v = st.session_state.get(f"map_{fkey}_{fld}")
+            if v is not None:
+                ov[fld] = NONE if v == "(non utilisée)" else v
         try:
-            df, w = parse_portfolio(f.name, f.getvalue())
+            df, w, info = parse_portfolio_ex(f.name, raw_bytes, ov)
         except Exception as e:
             st.error(f"{f.name} : lecture impossible ({type(e).__name__} : {e})")
             continue
         frames.append(df)
         notes += [f"{f.name} : {x}" for x in w]
+        panels.append((f.name, fkey, info))
     if not frames:
         return
     for n in notes:
         st.warning(n)
+    for fname, fkey, info in panels:
+        with st.expander(f"Colonnes reconnues : {fname}"):
+            st.caption("Chaque champ est associé automatiquement à une colonne de ton fichier. "
+                       "Vérifie, et corrige si une association est fausse : le résultat se met à jour.")
+            labels = []
+            for lb in info["labels"]:
+                if lb and lb not in labels:
+                    labels.append(lb)
+            opts = ["(non utilisée)"] + labels
+            cols = st.columns(3)
+            for k, (fld, title) in enumerate(FIELD_LABEL.items()):
+                cur = info["mapping"].get(fld)
+                cols[k % 3].selectbox(title, opts, index=(opts.index(cur) if cur in opts else 0),
+                                      key=f"map_{fkey}_{fld}")
     data = pd.concat(frames, ignore_index=True)
 
     multi = data["Client"].nunique() > 1
