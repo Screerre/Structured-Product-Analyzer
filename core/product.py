@@ -31,9 +31,9 @@ class Autocall:
     enabled: bool = True
     barrier: float = 1.00                         # % du niveau initial
     first_call_year: float = 1.0                  # INTERRUPTEUR periode de non-rappel
-    step_down: float = 0.0                        # INTERRUPTEUR step-down (pts/an)
-    step_plateau: bool = False                    # True : la barriere baisse par paliers annuels
-                                                  # False : pente continue (comportement historique)
+    step_down: float = 0.0                        # INTERRUPTEUR step-down : points PAR PALIER
+    step_period_years: float = 0.0                # duree d'un palier (1/12, 0.25, 0.5, 1.0)
+                                                  # 0 = pente continue, step_down en pts/an (historique)
 
 
 # =========================
@@ -80,7 +80,7 @@ class StructuredProduct:
             "autocall_barrier": self.autocall.barrier if self.autocall else None,
             "step_down": self.autocall.step_down if self.autocall else None,
             "first_call": self.autocall.first_call_year if self.autocall else None,
-            "step_plateau": self.autocall.step_plateau if self.autocall else None,
+            "step_period_years": self.autocall.step_period_years if self.autocall else None,
             "capital_barrier": self.capital.barrier if self.capital else None,
             "gain_barrier": self.capital.gain_barrier if self.capital else None,
             "decrement": self.decrement,
