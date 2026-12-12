@@ -37,8 +37,8 @@ Cles :
 - barriere_rappel_pct : barriere de remboursement anticipe automatique, en % du niveau initial (ex. 100)
 - premiere_constatation_rappel_ans : premiere date possible de rappel anticipe, en annees depuis la date de constatation initiale (ex. 1 ou 0.5)
 - step_down : true si la barriere de rappel diminue au fil du temps pendant la vie du produit, sinon false
-- step_down_pts_par_an : baisse de la barriere de rappel en points de pourcentage PAR AN (ex. 5), null s'il n'y a pas de step-down
-- step_down_paliers_annuels : true si la barriere de rappel baisse par paliers a chaque anniversaire (ex. 100 % la premiere annee, puis 97 %, puis 94 %...), false si elle baisse progressivement a chaque date de constatation, null s'il n'y a pas de step-down ou si ce n'est pas precise
+- step_down_pts : baisse de la barriere de rappel, en points de pourcentage, A CHAQUE PALIER (ex. 3 si la barriere perd 3 points a chaque palier), null s'il n'y a pas de step-down
+- step_down_periodicite : "mensuelle", "trimestrielle", "semestrielle" ou "annuelle" : frequence a laquelle la barriere baisse de ce montant (ex. "annuelle" si elle perd 3 points chaque annee), null s'il n'y a pas de step-down ou si ce n'est pas precise
 - protection_capital : true s'il existe une protection du capital a l'echeance (barriere, ou capital garanti), false si le capital est entierement expose a la baisse du sous-jacent sans aucune protection, null si le document ne le precise pas
 - barriere_capital_pct : seuil en dessous duquel le capital est perdu a l'echeance, en % du niveau initial (ex. 60 si le capital est rembourse tant que l'indice ne baisse pas de plus de 40%). Mets 0 si le capital est integralement garanti. null s'il n'y a pas de protection ou si ce n'est pas precise.
 - barriere_gain_echeance_pct : seuil de l'indice a l'echeance au-dessus duquel le gain final (coupons capitalises) est verse, en % du niveau initial (ex. 67). Si le gain n'est verse que lorsque l'indice est au niveau de la barriere de rappel, recopie cette barriere (ex. 100). null si non precise
@@ -52,6 +52,8 @@ Cles :
 - autres_mecanismes : liste de 5 phrases courtes maximum decrivant tout mecanisme particulier non couvert par les cles ci-dessus (levier, effet airbag, plafond du gain, effet cliquet, coupons mis en reserve...). Liste vide s'il n'y en a pas.
 """
 
+SD_PERIOD_MAP = {"mensuelle": "Chaque mois", "trimestrielle": "Chaque trimestre",
+                 "semestrielle": "Chaque semestre", "annuelle": "Chaque année"}
 NATURE_MAP = {"conditionnel": "conditional", "capitalise": "accrued", "garanti": "guaranteed"}
 PRESET_ALIASES = {"eurostoxx50": "Euro Stoxx 50", "cac40": "CAC 40", "dax": "DAX",
                   "sp500": "S&P 500", "nikkei225": "Nikkei 225"}
@@ -165,7 +167,7 @@ def clean(raw: dict) -> dict:
         barrier_cap = None
 
     step_down = _bool(raw.get("step_down"))
-    sd_pts = _num(raw.get("step_down_pts_par_an"), 0, 100)
+    sd_pts = _num(raw.get("step_down_pts"), 0, 100)
     if step_down is False:
         sd_pts = None
 
@@ -181,8 +183,9 @@ def clean(raw: dict) -> dict:
         "barriere_rappel_pct": _num(raw.get("barriere_rappel_pct"), 0, 200),
         "premiere_constatation_rappel_ans": _num(raw.get("premiere_constatation_rappel_ans"), 0.0, 40),
         "step_down": step_down,
-        "step_down_pts_par_an": sd_pts,
-        "step_down_paliers_annuels": _bool(raw.get("step_down_paliers_annuels")) if step_down is not False else None,
+        "step_down_pts": sd_pts,
+        "step_down_periodicite": (_enum(raw.get("step_down_periodicite"), list(SD_PERIOD_MAP))
+                                  if step_down is not False else None),
         "protection_capital": protection,
         "barriere_capital_pct": barrier_cap,
         "barriere_gain_echeance_pct": _num(raw.get("barriere_gain_echeance_pct"), 0, 200),
@@ -249,9 +252,10 @@ def apply_to_state(prefix: str, d: dict):
     # Step-down : absent de la brochure = pas de step-down
     usd = bool(d["step_down"]) if d["step_down"] is not None else False
     ss[f"{prefix}_usd"] = usd
-    if usd and d["step_down_pts_par_an"] is not None:
-        ss[f"{prefix}_sd_pct"] = float(d["step_down_pts_par_an"])
-    ss[f"{prefix}_sdp"] = bool(usd and d.get("step_down_paliers_annuels"))
+    if usd and d["step_down_pts"] is not None:
+        ss[f"{prefix}_sd_pct"] = float(d["step_down_pts"])
+    # Periodicite lue ; sinon "Chaque année" par defaut, modifiable dans le menu deroulant
+    ss[f"{prefix}_sdper"] = SD_PERIOD_MAP.get(d.get("step_down_periodicite"), "Chaque année")
 
     # Protection du capital : seulement si la brochure le precise
     if d["protection_capital"] is not None:
@@ -280,8 +284,8 @@ def _summary_rows(d: dict):
         ("barriere_rappel_pct", "Barrière de rappel", "{:g} %"),
         ("premiere_constatation_rappel_ans", "1re constatation de rappel", "{:g} an"),
         ("step_down", "Step-down", "{}"),
-        ("step_down_pts_par_an", "Step-down", "{:g} pts/an"),
-        ("step_down_paliers_annuels", "Step-down par paliers annuels", "{}"),
+        ("step_down_pts", "Step-down", "{:g} points par palier"),
+        ("step_down_periodicite", "Périodicité du step-down", "{}"),
         ("protection_capital", "Protection du capital", "{}"),
         ("barriere_capital_pct", "Barrière de capital", "{:g} %"),
         ("barriere_gain_echeance_pct", "Barrière du gain à l'échéance", "{:g} %"),
