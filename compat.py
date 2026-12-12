@@ -120,16 +120,6 @@ def assess(d: dict, max_obs: float = 12.0) -> dict:
 
     # ---------------- Approximations (seulement si le produit est calculable) ----------------
     if not blocking:
-        gain = d.get("barriere_gain_echeance_pct")
-        cap = d.get("barriere_capital_pct")
-        if gain is not None and cap is not None and abs(gain - cap) > 1e-9:
-            lo, hi = sorted((gain, cap))
-            approx.append(
-                f"Deux barrières à l'échéance : gain à partir de {_pct(gain)}, perte en capital "
-                f"sous {_pct(cap)}. Le moteur n'en utilise qu'une seule ({_pct(cap)}). Entre "
-                f"{_pct(lo)} et {_pct(hi)} la brochure rembourse le capital sans gain, alors que "
-                f"l'outil verse le gain : la probabilité de gain est surestimée.")
-
         n_obs = d.get("constatations_par_an")
         if n_obs and float(n_obs) > max_obs + 1e-9:
             approx.append(
@@ -155,6 +145,9 @@ def assess(d: dict, max_obs: float = 12.0) -> dict:
             and d.get("barriere_capital_pct") is None):
         notes.append("Barrière de perte en capital non trouvée dans la brochure : la valeur du "
                      "formulaire est conservée, à vérifier avant de lancer l'analyse.")
+    if d.get("step_down") and not d.get("step_down_periodicite"):
+        notes.append("Périodicité du step-down non trouvée dans la brochure : « Chaque année » retenu, "
+                     "à vérifier dans le menu du formulaire.")
     if und == "panier_pondere":
         notes.append("Panier pondéré : construis-le dans le mode « Panier construit » du sous-jacent.")
     autres = d.get("autres_mecanismes") or []
