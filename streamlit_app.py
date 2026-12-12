@@ -32,6 +32,9 @@ N_SIMS = 20000
 # Prime de risque actions retenue (CAPM, beta = 1 pour un indice large)
 PRIME_RISQUE = 0.05
 
+# Decrement en points : au-dela de ce taux annuel, la saisie est consideree comme une erreur
+MAX_DEC_RATE = 0.08
+
 
 # ==================================================================
 # Helpers
@@ -52,6 +55,23 @@ def field(container, label, key, default, step=1.0, disabled=False, min_value=No
     init_state(key, float(default))
     return container.number_input(label, step=step, format="%.2f", key=key,
                                   disabled=disabled, min_value=min_value)
+
+
+def keep(key, default):
+    """
+    Valeur d'un champ masque. Streamlit efface l'etat d'un widget qui n'est pas affiche :
+    on relit la valeur et on la reecrit pour qu'elle survive tant que le champ est cache.
+    """
+    v = st.session_state.get(key, default)
+    st.session_state[key] = v
+    return v
+
+
+def show_approx(prefix: str):
+    """Rappelle, au-dessus des resultats, les regles du produit que le moteur approche."""
+    a = st.session_state.get(f"{prefix}_assess")
+    if a and a.get("approx"):
+        st.warning("Résultat approximatif sur ces points :\n\n" + "\n".join(f"- {m}" for m in a["approx"]))
 
 
 def expected_return(r: float) -> float:
@@ -88,6 +108,40 @@ def product_form(prefix: str, defaults: dict):
     c3, c4 = st.columns(2)
     spot = field(c3, "Niveau initial", f"{prefix}_spot", 100.0, step=1.0, min_value=0.01)
     r = field(c4, "Taux sans risque (%)", f"{prefix}_r_pct", 2.5, step=0.1) / 100.0
+
+    # Decrement en POINTS : il est exprime dans l'unite de l'indice reel (50 points sur un indice
+    # a 4 800 coutent environ 1 % par an, mais 50 % sur une base 100). On bloque tout calcul incoherent.
+    _dp = float(spec.get("dec_pts", 0.0) or 0.0)
+    if _dp > 0:
+        real = field(st, "Niveau réel de l'indice (pour le décrément en points)", f"{prefix}_reallvl",
+                     0.0, step=1.0, min_value=0.0)
+        st.caption("À renseigner si le « Niveau initial » ci-dessus est en base 100 : le décrément est en "
+                   "points de l'indice réel. Laisse 0 si le niveau initial est déjà le niveau réel.")
+        base_lvl = real if real > 0 else spot
+        dec_rate_y = _dp / base_lvl
+        if dec_rate_y > MAX_DEC_RATE:
+            msg = (f"Décrément incohérent : {_dp:g} points sur un indice à {base_lvl:g} représentent "
+                   f"{dec_rate_y * 100:.0f} % par an. Renseigne le niveau réel de l'indice, ou vérifie le "
+                   f"décrément lu dans la brochure.")
+            st.error(msg)
+            spec["ready"] = False
+            spec["block_msg"] = msg
+        else:
+            if real > 0:
+                spec["dec_pts"] = _dp * spot / real      # converti dans l'echelle du niveau initial
+            st.caption(f"Décrément : {_dp:g} points sur {base_lvl:g}, soit {dec_rate_y * 100:.2f} % par an au départ.")
+    _dr = float(spec.get("dec_rate", 0.0) or 0.0)
+    if _dr > 0 and _dp <= 0:
+        st.caption(f"Décrément appliqué : {_dr * 100:.2f} % par an (champ saisi en fraction : "
+                   f"0,0316 pour 3,16 %).")
+
+    # Produit hors perimetre (taux, callable, target, worst-of...) : aucun calcul
+    _assess = st.session_state.get(f"{prefix}_assess")
+    if _assess and _assess["level"] == "bloque":
+        msg = "Produit non modélisé : " + " ".join(_assess["blocking"])
+        spec["ready"] = False
+        spec["block_msg"] = (spec.get("block_msg") + " " if spec.get("block_msg") else "") + msg
+
     c5, c6 = st.columns(2)
     init_state(f"{prefix}_mat", float(defaults["maturity"]))
     maturity = c5.number_input("Maturité (ans)", step=0.25, format="%.2f", key=f"{prefix}_mat")
@@ -116,11 +170,16 @@ def product_form(prefix: str, defaults: dict):
         st.caption(f"Soit {crate_period*100:.3f}% versé à chaque constatation "
                    f"({FREQ_LABEL[frequency].lower()}, {round(1/step)}/an).")
 
-    c9, c10 = st.columns(2)
-    cbar = field(c9, "Barr. coupon (%)", f"{prefix}_cbar_pct", 70.0, step=1.0,
-                 disabled=(cnat != "conditional"), min_value=0.0) / 100.0
-    init_state(f"{prefix}_cmem", True)
-    cmem = c10.checkbox("Mémoire", disabled=(cnat != "conditional"), key=f"{prefix}_cmem")
+    if cnat == "conditional":
+        c9, c10 = st.columns(2)
+        cbar = field(c9, "Barr. coupon (%)", f"{prefix}_cbar_pct", 70.0, step=1.0,
+                     min_value=0.0) / 100.0
+        init_state(f"{prefix}_cmem", True)
+        cmem = c10.checkbox("Mémoire", key=f"{prefix}_cmem")
+    else:
+        # Sans coupon conditionnel, barriere de coupon et memoire n'existent pas : champs masques
+        cbar = float(keep(f"{prefix}_cbar_pct", 70.0)) / 100.0
+        cmem = bool(keep(f"{prefix}_cmem", True))
 
     st.caption("Rappel & protection")
     c11, c12 = st.columns(2)
@@ -131,13 +190,18 @@ def product_form(prefix: str, defaults: dict):
     c13, c14 = st.columns(2)
     init_state(f"{prefix}_usd", bool(defaults["stepdown"]))
     usd = c13.checkbox("Step-down", key=f"{prefix}_usd")
-    sd = field(c14, "Step-down (pts/an)", f"{prefix}_sd_pct", 5.0, step=0.5,
-               disabled=not usd, min_value=0.0) / 100.0
+    if usd:
+        sd = field(c14, "Step-down (pts/an)", f"{prefix}_sd_pct", 5.0, step=0.5,
+                   min_value=0.0) / 100.0
+    else:
+        sd = float(keep(f"{prefix}_sd_pct", 5.0)) / 100.0
     init_state(f"{prefix}_kon", True)
     kon = st.checkbox("Protection du capital", key=f"{prefix}_kon")
-    kbar = field(st, "Barr. protection capital (%)", f"{prefix}_kbar_pct", 60.0, step=1.0,
-                 disabled=not kon, min_value=0.0) / 100.0
-    if not kon:
+    if kon:
+        kbar = field(st, "Barr. protection capital (%)", f"{prefix}_kbar_pct", 60.0, step=1.0,
+                     min_value=0.0) / 100.0
+    else:
+        keep(f"{prefix}_kbar_pct", 60.0)
         kbar = 1.0
         st.caption("Sans protection : toute baisse du sous-jacent à l'échéance est supportée par le porteur.")
 
@@ -179,7 +243,7 @@ with tab_one:
     drift = expected_return(r)
 
     if not spec.get("ready", True):
-        st.warning("Calibre d'abord le sous-jacent.")
+        st.warning(spec.get("block_msg") or "Calibre d'abord le sous-jacent.")
     elif st.button("Lancer l'analyse", type="primary", key="run_single"):
         with st.spinner("Simulation..."):
             cal, res, stats = run_product(prod, spec, r, spot, int(n_sims),
@@ -187,6 +251,7 @@ with tab_one:
         an = ProbabilityAnalyzer()
         n = int(n_sims)
 
+        show_approx("S")
         s1, s2, s3 = st.tabs(["Synthèse", "Probas par date", "Graphiques"])
         with s1:
             c = st.columns(4)
@@ -241,13 +306,17 @@ with tab_cmp:
         driftB = expected_return(rB)
 
     if not (specA.get("ready", True) and specB.get("ready", True)):
-        st.warning("Calibre les deux sous-jacents.")
+        _m = [f"Produit {k} : {sp['block_msg']}" for k, sp in (("A", specA), ("B", specB))
+              if not sp.get("ready", True) and sp.get("block_msg")]
+        st.warning(" ".join(_m) or "Calibre les deux sous-jacents.")
     elif st.button("Comparer", type="primary", key="run_cmp"):
         with st.spinner("Simulation..."):
             # Meme graine pour A et B : l'ecart mesure vient des parametres, pas du bruit.
             calA, resA, stA = run_product(pA, specA, rA, spA, int(n_sims_c), seed=42, drift=driftA)
             calB, resB, stB = run_product(pB, specB, rB, spB, int(n_sims_c), seed=42, drift=driftB)
 
+        show_approx("A")
+        show_approx("B")
         rows = [
             ("Proba de rappel", f"{stA['prob_autocall']*100:.1f}%", f"{stB['prob_autocall']*100:.1f}%"),
             ("Proba de perte", f"{stA['prob_loss']*100:.1f}%", f"{stB['prob_loss']*100:.1f}%"),
