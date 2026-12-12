@@ -32,6 +32,8 @@ class Autocall:
     barrier: float = 1.00                         # % du niveau initial
     first_call_year: float = 1.0                  # INTERRUPTEUR periode de non-rappel
     step_down: float = 0.0                        # INTERRUPTEUR step-down (pts/an)
+    step_plateau: bool = False                    # True : la barriere baisse par paliers annuels
+                                                  # False : pente continue (comportement historique)
 
 
 # =========================
@@ -39,8 +41,12 @@ class Autocall:
 # =========================
 @dataclass
 class CapitalProtection:
-    barrier: float = 0.60
+    barrier: float = 0.60                         # sous ce niveau a l'echeance : perte en capital
     european: bool = True
+    # Barriere de VERSEMENT DU GAIN a l'echeance (produit "accrued" uniquement).
+    # None = identique a la barriere de capital (comportement historique).
+    # Entre `barrier` et `gain_barrier` : capital rembourse a 100 %, sans gain.
+    gain_barrier: Optional[float] = None
 
 
 # =========================
@@ -74,6 +80,8 @@ class StructuredProduct:
             "autocall_barrier": self.autocall.barrier if self.autocall else None,
             "step_down": self.autocall.step_down if self.autocall else None,
             "first_call": self.autocall.first_call_year if self.autocall else None,
+            "step_plateau": self.autocall.step_plateau if self.autocall else None,
             "capital_barrier": self.capital.barrier if self.capital else None,
+            "gain_barrier": self.capital.gain_barrier if self.capital else None,
             "decrement": self.decrement,
         }
