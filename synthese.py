@@ -66,13 +66,13 @@ def _read_raw(name: str, data: bytes) -> pd.DataFrame:
                 continue
             if _find_header(raw) is not None:
                 return raw
-        raise ValueError("colonnes « Libelle » et « Valeur actuelle » (ou « Cours actuel ») introuvables")
+        raise ValueError("colonnes « Libellé » et « Valeur actuelle » (ou « Cours actuel ») introuvables")
     xls = pd.ExcelFile(io.BytesIO(data))
     for sheet in xls.sheet_names:
         raw = xls.parse(sheet, header=None, dtype=object)
         if _find_header(raw) is not None:
             return raw
-    raise ValueError("colonnes « Libelle » et « Valeur actuelle » (ou « Cours actuel ») introuvables")
+    raise ValueError("colonnes « Libellé » et « Valeur actuelle » (ou « Cours actuel ») introuvables")
 
 
 def parse_portfolio(name: str, data: bytes):
@@ -103,7 +103,7 @@ def parse_portfolio(name: str, data: bytes):
     va = va.fillna(q * c)
     if "quantite" not in out.columns and "val_act" not in out.columns and va.isna().all() and c.notna().any():
         va = c.copy()
-        warns.append("pas de quantite ni de valeur actuelle : le cours actuel est utilise comme valeur de la ligne.")
+        warns.append("pas de quantité ni de valeur actuelle : le cours actuel est utilisé comme valeur de la ligne.")
     vachat = _num(out["val_achat"]) if "val_achat" in out.columns else _nan_series(out.index)
     vachat = vachat.fillna(q * p)
     if "quantite" not in out.columns and vachat.isna().all() and p.notna().any():
@@ -116,8 +116,8 @@ def parse_portfolio(name: str, data: bytes):
         "Client": re.sub(r"\.[A-Za-z0-9]+$", "", name),
         "Enveloppe": _text(out, "enveloppe", "Enveloppe unique"),
         "ISIN": isin,
-        "Libelle": out["libelle"].astype(str).str.strip(),
-        "Classe": _text(out, "classe", "Non classe"),
+        "Libellé": out["libelle"].astype(str).str.strip(),
+        "Classe": _text(out, "classe", "Non classé"),
         "Type": _text(out, "type", ""),
         "Valeur_achat": vachat,
         "Valeur_actuelle": va,
@@ -126,12 +126,12 @@ def parse_portfolio(name: str, data: bytes):
 
     bad = res["Valeur_actuelle"].isna() | (res["Valeur_actuelle"] <= 0)
     if bad.any():
-        warns.append(f"{int(bad.sum())} ligne(s) ignoree(s) : valeur actuelle absente ou nulle.")
+        warns.append(f"{int(bad.sum())} ligne(s) ignorée(s) : valeur actuelle absente ou nulle.")
     res = res[~bad].reset_index(drop=True)
     if res.empty:
         raise ValueError("aucune ligne exploitable")
     if "classe" not in cols:
-        warns.append("colonne « Classe d'actifs » absente : toutes les lignes sont « Non classe ».")
+        warns.append("colonne « Classe d'actifs » absente : toutes les lignes sont « Non classé ».")
     return res, warns
 
 
@@ -174,7 +174,7 @@ svg{width:100%;height:100%;display:block}
 #hint{position:absolute;right:2px;top:1px;color:#5d6773;font-size:11.5px}
 </style>
 <div id="wrap">
-  <div id="ttl">REPARTITION DE L'ENCOURS</div>
+  <div id="ttl">RÉPARTITION DE L'ENCOURS</div>
   <svg id="svg" viewBox="-350 -330 700 660">
     <g id="arcs"></g>
     <circle id="hole" r="86" fill="#000" stroke="#1B1F24" stroke-width="1.5"></circle>
@@ -357,10 +357,10 @@ def synthese_tab():
     import streamlit as st
     import streamlit.components.v1 as components
 
-    st.markdown("Vue globale des **encours** d'un client, a partir de l'export de son portefeuille.")
+    st.markdown("Vue globale des **encours** d'un client, à partir de l'export de son portefeuille.")
     files = st.file_uploader("Export du portefeuille (Excel ou CSV), un fichier par client",
                              type=["xlsx", "csv"], accept_multiple_files=True, key="syn_files")
-    st.caption("Le fichier est lu dans l'application : aucune donnee n'est envoyee a un service externe.")
+    st.caption("Le fichier est lu dans l'application : aucune donnée n'est envoyée à un service externe.")
     if not files:
         return
 
@@ -402,19 +402,52 @@ def synthese_tab():
     k[4].metric("Classes d'actifs", f"{data['Classe'].nunique()}")
 
     # Diversification : poids des lignes
-    w = (data.groupby(["Client", "Enveloppe", "Libelle"])["Valeur_actuelle"].sum() / total)
+    w = (data.groupby(["Client", "Enveloppe", "Libellé"])["Valeur_actuelle"].sum() / total)
     w = w.sort_values(ascending=False)
     d = st.columns(3)
     d[0].metric("Ligne la plus lourde", f"{w.iloc[0] * 100:.1f} %")
     d[1].metric("5 plus grosses lignes", f"{w.iloc[:5].sum() * 100:.1f} %")
     d[2].metric("Nb effectif de lignes", f"{1.0 / float((w ** 2).sum()):.1f}",
-                help="Inverse de la somme des carres des poids. Plus il est proche du nombre de lignes, "
-                     "plus l'encours est reparti de facon egale.")
+                help="Inverse de la somme des carrés des poids. Plus il est proche du nombre de lignes, "
+                     "plus l'encours est réparti de façon égale.")
+
+    # ----- Rapport PDF du client -----
+    with st.expander("Rapport PDF du portefeuille"):
+        if multi and scope == "Tous les clients":
+            st.info("Sélectionne un client dans la liste ci-dessus pour générer son rapport.")
+        else:
+            try:
+                from pdf_report import generate_portfolio_pdf, DEFAULT_BRAND
+                cname = str(data["Client"].iloc[0])
+                c1, c2 = st.columns(2)
+                cab = c1.text_input("Nom du cabinet", key="pdf_cab")
+                ori = c2.text_input("N° ORIAS", key="pdf_orias")
+                c3, c4 = st.columns(2)
+                cli = c3.text_input("Nom du client (affiché sur le rapport)", value=cname,
+                                    key=f"pdf_client_{cname}")
+                if "pdf_color" not in st.session_state:
+                    st.session_state["pdf_color"] = DEFAULT_BRAND
+                col = c4.color_picker("Couleur du cabinet", key="pdf_color")
+                logo = st.file_uploader("Logo du cabinet (PNG ou JPG, facultatif)",
+                                        type=["png", "jpg", "jpeg"], key="pdf_logo")
+                st.caption("Ces informations ne sont pas conservées : elles sont à ressaisir à chaque session.")
+                pdf_bytes = generate_portfolio_pdf(data, {
+                    "cabinet": cab, "orias": ori, "client": cli, "couleur": col,
+                    "logo": logo.getvalue() if logo is not None else None})
+                fname = "bilan_" + "".join(ch if ch.isalnum() else "_" for ch in cli).strip("_") + ".pdf"
+                kw = dict(label="Télécharger le rapport PDF", data=pdf_bytes, file_name=fname,
+                          mime="application/pdf", type="primary", key="dl_pdf_pf")
+                try:
+                    st.download_button(on_click="ignore", **kw)
+                except TypeError:
+                    st.download_button(**kw)
+            except Exception as e:
+                st.warning(f"Le rapport PDF n'a pas pu être généré : {type(e).__name__} : {e}")
 
     order = st.radio("Regrouper par", ["Enveloppe puis classe d'actifs", "Classe d'actifs puis enveloppe"],
                      horizontal=True, key="syn_order")
     levels = ["Enveloppe", "Classe"] if order.startswith("Enveloppe") else ["Classe", "Enveloppe"]
-    path = (["Client"] if (multi and scope == "Tous les clients") else []) + levels + ["Libelle"]
+    path = (["Client"] if (multi and scope == "Tous les clients") else []) + levels + ["Libellé"]
 
     components.html(build_sunburst_html(data, path, "Portefeuille", height=700), height=710)
 
