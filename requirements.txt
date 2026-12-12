@@ -6,3 +6,4 @@ yfinance
 plotly
 mistralai
 openpyxl
+reportlab
