@@ -155,46 +155,74 @@ def _tree(df: pd.DataFrame, path: list, value: str = "Valeur_actuelle") -> list:
 SUNBURST_HTML = r"""
 <style>
 html,body{margin:0;background:#000;overflow:hidden}
-#wrap{position:relative;width:100%;height:__H__px;background:#000;
+#wrap{position:relative;width:100%;height:__H__px;background:#000;color:#B8BEC6;
   font-family:'Source Sans Pro','Helvetica Neue',Arial,sans-serif;user-select:none}
-svg{width:100%;height:100%;display:block}
-.arc{stroke:#000;stroke-width:1.6;cursor:pointer;transition:fill .55s ease,filter .15s}
-.arc.leaf{cursor:default}
-.arc:hover{filter:brightness(1.2)}
-.lbl{fill:#fff;font-weight:600;pointer-events:none;paint-order:stroke;
-  stroke:rgba(0,0,0,.5);stroke-width:2.4px;stroke-linejoin:round;animation:fi .45s ease both}
-@keyframes fi{from{opacity:0}to{opacity:1}}
-#tip{position:absolute;pointer-events:none;background:#111418;border:1px solid #4EA8DE;color:#fff;
-  padding:8px 11px;font-size:12.5px;line-height:1.45;border-radius:3px;display:none;white-space:nowrap}
-#hole{cursor:default}
-.c1{fill:#D7DCE2;font-size:15px;font-weight:600;text-anchor:middle}
-.c2{fill:#4EA8DE;font-size:23px;font-weight:700;text-anchor:middle}
-.c3{fill:#8794A3;font-size:12px;text-anchor:middle}
 #ttl{position:absolute;left:2px;top:0;color:#4EA8DE;font-size:13px;letter-spacing:.6px}
-#hint{position:absolute;right:2px;top:1px;color:#5d6773;font-size:11.5px}
+#main{position:absolute;left:0;right:0;top:30px;bottom:6px;display:flex;align-items:center;
+  justify-content:center;gap:56px}
+#svgw{flex:0 0 auto;height:100%;aspect-ratio:1/1;max-width:52%}
+svg{width:100%;height:100%;display:block}
+.arc{stroke:#000;stroke-width:2.2;cursor:pointer;transition:opacity .25s ease,fill .5s ease}
+.arc.leaf{cursor:default}
+.arc.dim{opacity:.22 !important}
+.pl.dim{opacity:.12 !important}
+.pl{pointer-events:none;font-size:12.5px;font-weight:700;text-anchor:middle;animation:fi .4s ease both}
+@keyframes fi{from{opacity:0}to{opacity:1}}
+#hole{fill:#000;stroke:#1B1F24;stroke-width:1.5}
+.c1{fill:#8794A3;font-size:11.5px;letter-spacing:.8px;text-anchor:middle;text-transform:uppercase}
+.c2{fill:#fff;font-size:25px;font-weight:700;text-anchor:middle}
+.c3{fill:#4EA8DE;font-size:12.5px;text-anchor:middle}
+.c4{fill:#5d6773;font-size:11px;text-anchor:middle}
+#leg{flex:1 1 0;max-width:560px;max-height:100%;display:flex;flex-direction:column;min-width:0}
+#crumb{font-size:12px;letter-spacing:.5px;color:#8794A3;margin-bottom:8px;min-height:18px;text-transform:uppercase}
+#crumb span.k{cursor:pointer;color:#4EA8DE}
+#crumb span.k:hover{text-decoration:underline}
+#rows{overflow-y:auto;padding-right:6px;scrollbar-width:thin;scrollbar-color:#2A2F36 #000}
+.row{display:grid;grid-template-columns:12px 1fr auto 62px 10px;align-items:center;column-gap:10px;
+  padding:7px 8px 8px 8px;border-bottom:1px solid #14181d;cursor:default;position:relative;
+  transition:background .15s}
+.row.go{cursor:pointer}
+.row:hover,.row.hot{background:#0d1217}
+.row .d{width:10px;height:10px;border-radius:2px}
+.row .n{font-size:14px;color:#D7DCE2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .v{font-size:13px;color:#8794A3;text-align:right;white-space:nowrap}
+.row .p{font-size:14px;font-weight:700;color:#fff;text-align:right}
+.row .ch{color:#3a4350;font-size:15px;text-align:center}
+.row .bar{position:absolute;left:30px;right:90px;bottom:2px;height:2px;background:#11161b}
+.row .bar i{display:block;height:100%}
+#hint{margin-top:10px;color:#5d6773;font-size:11.5px}
 </style>
 <div id="wrap">
   <div id="ttl">RÉPARTITION DE L'ENCOURS</div>
-  <svg id="svg" viewBox="-350 -330 700 660">
-    <g id="arcs"></g>
-    <circle id="hole" r="86" fill="#000" stroke="#1B1F24" stroke-width="1.5"></circle>
-    <g id="lbls"></g>
-    <text id="t1" class="c1" y="-14"></text>
-    <text id="t2" class="c2" y="16"></text>
-    <text id="t3" class="c3" y="38"></text>
-  </svg>
-  <div id="hint">Clique sur une part pour zoomer, au centre pour remonter</div>
-  <div id="tip"></div>
+  <div id="main">
+    <div id="svgw">
+      <svg id="svg" viewBox="-230 -230 460 460">
+        <g id="arcs"></g>
+        <circle id="hole" r="98"></circle>
+        <g id="lbls"></g>
+        <text id="t1" class="c1" y="-20"></text>
+        <text id="t2" class="c2" y="8"></text>
+        <text id="t3" class="c3" y="30"></text>
+        <text id="t4" class="c4" y="50"></text>
+      </svg>
+    </div>
+    <div id="leg">
+      <div id="crumb"></div>
+      <div id="rows"></div>
+      <div id="hint">Survole pour le détail, clique sur une part ou une ligne pour zoomer.</div>
+    </div>
+  </div>
 </div>
 <script>
 const DATA = __DATA__;
 const ROOT_LABEL = __LABEL__;
-const PALETTE = ["#4EA8DE","#3FB68B","#8A7FD6","#D9798B","#4FB3BF","#B084CC","#7FA7C9","#6FB38A","#A3B3C4","#C48BA8"];
-const R = 322, HOLE = 90, TAU = Math.PI * 2, NS = "http://www.w3.org/2000/svg";
+const PALETTE = ["#4EA8DE","#3FB68B","#7C9CBF","#2F7FB5","#5CBFAE","#8794A3","#A9B8CC","#4B6A8A"];
+const HOLE = 98, TAU = Math.PI * 2, NS = "http://www.w3.org/2000/svg";
 const nf = new Intl.NumberFormat('fr-FR', {maximumFractionDigits: 0});
 const eur = v => nf.format(Math.round(v)).replace(/[  ]/g, ' ') + ' €';
 const pct = v => (v * 100).toFixed(1).replace('.', ',') + ' %';
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const cut = (s, n) => s.length > n ? s.slice(0, n - 1) + '…' : s;
 
 function build(n, parent, depth) {
   const node = {name: n.name, parent, depth, children: [], value: 0};
@@ -219,15 +247,18 @@ function mix(hex, t) {
   const h = hex.replace('#', ''), v = [0, 2, 4].map(i => parseInt(h.substr(i, 2), 16));
   return '#' + v.map(c => Math.round(c + (255 - c) * t).toString(16).padStart(2, '0')).join('');
 }
-// couleur d'un noeud selon la vue courante : les enfants directs de la vue ont chacun leur teinte,
-// les niveaux plus profonds reprennent la teinte du parent en plus clair
+function lum(hex) {
+  const h = hex.replace('#', ''), v = [0, 2, 4].map(i => parseInt(h.substr(i, 2), 16) / 255);
+  return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+}
+// teinte d'un enfant direct de la vue : palette, puis variantes plus claires s'il y en a plus de 8
+function baseColor(i) { return i < PALETTE.length ? PALETTE[i] : mix(PALETTE[i % PALETTE.length], 0.35); }
 function colorOf(n, f) {
   let c1 = n; while (c1.depth > f.depth + 1) c1 = c1.parent;
-  const base = PALETTE[f.children.indexOf(c1) % PALETTE.length];
-  const d = n.depth - f.depth;
-  if (d <= 1) return base;
+  const base = baseColor(f.children.indexOf(c1));
+  if (n.depth - f.depth <= 1) return base;
   const j = n.parent.children.indexOf(n);
-  return mix(base, 0.16 + 0.11 * (j % 3));
+  return mix(base, 0.22 + 0.12 * (j % 3));
 }
 function arcPath(a0, a1, r0, r1) {
   if (a1 - a0 < 1e-4 || r1 - r0 < 0.5) return '';
@@ -237,90 +268,105 @@ function arcPath(a0, a1, r0, r1) {
   const A = P(a0, r1), B = P(a1, r1), C = P(a1, r0), D = P(a0, r0);
   return `M${A[0]},${A[1]}A${r1},${r1} 0 ${lg} 1 ${B[0]},${B[1]}L${C[0]},${C[1]}A${r0},${r0} 0 ${lg} 0 ${D[0]},${D[1]}Z`;
 }
+// anneau 1 epais, anneau 2 fin (detail) ; un seul anneau large quand il n'y a rien de plus profond
+function bounds(d, rings) {
+  if (rings === 1) return [HOLE, 206];
+  return d <= 1 ? [HOLE, 166] : [174, 214];
+}
 function target(n, f, rings) {
   const span = f.x1 - f.x0, cl = v => Math.max(0, Math.min(1, v));
   const a0 = cl((n.x0 - f.x0) / span) * TAU, a1 = cl((n.x1 - f.x0) / span) * TAU;
-  const d = n.depth - f.depth, rad = j => HOLE + (R - HOLE) * Math.max(0, Math.min(rings, j)) / rings;
-  const vis = d >= 1 && d <= rings && n.x0 >= f.x0 - 1e-9 && n.x1 <= f.x1 + 1e-9;
-  return {a0, a1, r0: rad(d - 1), r1: rad(d), op: vis ? 1 : 0, vis};
+  const d = Math.max(1, Math.min(rings, n.depth - f.depth));
+  const vis = n.depth - f.depth >= 1 && n.depth - f.depth <= rings && n.x0 >= f.x0 - 1e-9 && n.x1 <= f.x1 + 1e-9;
+  const b = bounds(d, rings);
+  return {a0, a1, r0: b[0], r1: b[1], op: vis ? 1 : 0, vis};
 }
 
 const gArcs = document.getElementById('arcs'), gLbl = document.getElementById('lbls');
-const tip = document.getElementById('tip'), wrap = document.getElementById('wrap');
+const rowsEl = document.getElementById('rows'), crumbEl = document.getElementById('crumb');
+const T = ['t1','t2','t3','t4'].map(id => document.getElementById(id));
+T.forEach(t => t.style.pointerEvents = 'none');
+let focus = root, rings = 2, anim = null, hovering = null;
+
 all.forEach(n => {
   n.cur = {a0: 0, a1: 0, r0: HOLE, r1: HOLE, op: 0};
   const p = document.createElementNS(NS, 'path');
   p.setAttribute('class', 'arc' + (n.children.length ? '' : ' leaf'));
   p.style.opacity = 0; p.style.pointerEvents = 'none';
   n.el = p; gArcs.appendChild(p);
-  p.addEventListener('click', () => { if (n.children.length) go(n, 650); });
-  p.addEventListener('mousemove', e => showTip(n, e));
-  p.addEventListener('mouseleave', () => { tip.style.display = 'none'; });
+  p.addEventListener('click', () => { if (n.children.length) go(n, 600); });
+  p.addEventListener('mouseenter', () => hover(n));
+  p.addEventListener('mouseleave', () => hover(null));
 });
-function showTip(n, e) {
-  let h = `<b>${esc(n.name)}</b><br>${eur(n.value)}<br>${pct(n.value / root.value)} du total`;
-  if (n.parent && n.parent !== root) h += `<br>${pct(n.value / n.parent.value)} de ${esc(n.parent.name)}`;
-  tip.innerHTML = h; tip.style.display = 'block';
-  const b = wrap.getBoundingClientRect();
-  let x = e.clientX - b.left + 16, y = e.clientY - b.top + 14;
-  if (x + tip.offsetWidth > b.width - 4) x = e.clientX - b.left - tip.offsetWidth - 16;
-  if (y + tip.offsetHeight > b.height - 4) y = e.clientY - b.top - tip.offsetHeight - 14;
-  tip.style.left = Math.max(2, x) + 'px'; tip.style.top = Math.max(2, y) + 'px';
-}
 
-let focus = root, rings = 2, anim = null;
-function setCenter() {
-  const t1 = document.getElementById('t1'), t2 = document.getElementById('t2'), t3 = document.getElementById('t3');
-  const nm = focus === root ? 'Encours total' : focus.name;
-  t1.textContent = nm.length > 22 ? nm.slice(0, 21) + '…' : nm;
-  t2.textContent = eur(focus.value);
-  t3.textContent = focus === root ? '' : pct(focus.value / root.value) + ' du total';
-  const hole = document.getElementById('hole');
-  hole.style.cursor = focus === root ? 'default' : 'pointer';
+function related(a, n) {
+  for (let x = a; x; x = x.parent) if (x === n) return true;
+  for (let x = n; x; x = x.parent) if (x === a) return true;
+  return false;
 }
-document.getElementById('hole').addEventListener('click', () => { if (focus.parent) go(focus.parent, 650); });
-['t1','t2','t3'].forEach(id => document.getElementById(id).style.pointerEvents = 'none');
+function hover(n) {
+  hovering = n;
+  all.forEach(a => { if (a.t && a.t.vis) a.el.classList.toggle('dim', !!n && !related(a, n)); });
+  [...gLbl.children].forEach(t => t.classList.toggle('dim', !!n && !related(t._n, n)));
+  [...rowsEl.children].forEach(r => r.classList.toggle('hot', n && r._n === n));
+  center();
+}
+function center() {
+  const n = hovering || focus;
+  const nm = n === root ? 'Encours total' : n.name;
+  T[0].textContent = cut(nm, 26);
+  T[1].textContent = eur(n.value);
+  T[2].textContent = n === root ? '' : pct(n.value / root.value) + ' du total';
+  T[3].textContent = (!hovering && focus !== root) ? '‹ cliquer pour remonter' : '';
+  document.getElementById('hole').style.cursor = (focus !== root && !hovering) ? 'pointer' : 'default';
+}
+document.getElementById('hole').addEventListener('click', () => { if (focus.parent) go(focus.parent, 600); });
+
+function legend() {
+  const chain = []; for (let x = focus; x; x = x.parent) chain.unshift(x);
+  crumbEl.innerHTML = chain.map((x, i) => i < chain.length - 1
+    ? `<span class="k" data-i="${i}">${esc(x === root ? 'Portefeuille' : x.name)}</span>`
+    : `<span>${esc(x === root ? 'Portefeuille' : x.name)}</span>`).join(' › ');
+  crumbEl.querySelectorAll('.k').forEach(el => el.addEventListener('click', () => go(chain[+el.dataset.i], 600)));
+  rowsEl.innerHTML = '';
+  focus.children.forEach((c, i) => {
+    const r = document.createElement('div');
+    r.className = 'row' + (c.children.length ? ' go' : ''); r._n = c;
+    const col = baseColor(i), share = c.value / focus.value;
+    r.innerHTML = `<span class="d" style="background:${col}"></span><span class="n" title="${esc(c.name)}">${esc(c.name)}</span>`
+      + `<span class="v">${eur(c.value)}</span><span class="p">${pct(share)}</span>`
+      + `<span class="ch">${c.children.length ? '›' : ''}</span>`
+      + `<span class="bar"><i style="width:${(share * 100).toFixed(1)}%;background:${col}"></i></span>`;
+    r.addEventListener('mouseenter', () => hover(c));
+    r.addEventListener('mouseleave', () => hover(null));
+    r.addEventListener('click', () => { if (c.children.length) go(c, 600); });
+    rowsEl.appendChild(r);
+  });
+  rowsEl.scrollTop = 0;
+}
 
 function labels() {
   gLbl.innerHTML = '';
-  let k = 0;
   all.forEach(n => {
-    if (!n.t.vis) return;
+    if (!n.t.vis || n.depth - focus.depth !== 1) return;
     const c = n.cur, am = (c.a0 + c.a1) / 2, rm = (c.r0 + c.r1) / 2;
-    const arcLen = rm * (c.a1 - c.a0), thick = c.r1 - c.r0, d = n.depth - focus.depth;
-    const fs = Math.max(11, Math.min(14.5, thick * 0.3));
-    if (thick < fs + 8) return;
-    const cw = fs * 0.6, maxCh = Math.floor((arcLen - 10) / cw), minTrunc = d === 1 ? 7 : 14;
-    const share = pct(n.value / focus.value);
-    let txt = n.name + '  ' + share;
-    if (txt.length > maxCh) txt = n.name;
-    if (txt.length > maxCh) { if (maxCh < minTrunc || (d > 1 && n.children.length)) return; txt = n.name.slice(0, maxCh - 1) + '…'; }
-    const flip = Math.cos(am) < 0, id = 'pp' + (k++);
-    const P = (a, r) => [r * Math.sin(a), -r * Math.cos(a)];
-    const lg = (c.a1 - c.a0) > Math.PI ? 1 : 0;
-    const A = P(c.a0, rm), B = P(c.a1, rm);
-    const path = document.createElementNS(NS, 'path');
-    path.setAttribute('id', id);
-    path.setAttribute('d', flip ? `M${B[0]},${B[1]}A${rm},${rm} 0 ${lg} 0 ${A[0]},${A[1]}`
-                                : `M${A[0]},${A[1]}A${rm},${rm} 0 ${lg} 1 ${B[0]},${B[1]}`);
-    path.setAttribute('fill', 'none');
+    if (rm * (c.a1 - c.a0) < 40 || c.r1 - c.r0 < 30) return;
+    const col = colorOf(n, focus);
     const t = document.createElementNS(NS, 'text');
-    t.setAttribute('class', 'lbl'); t.setAttribute('font-size', fs);
-    t.setAttribute('text-anchor', 'middle'); t.setAttribute('dy', '.35em');
-    const tp = document.createElementNS(NS, 'textPath');
-    tp.setAttribute('href', '#' + id);
-    tp.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#' + id);
-    tp.setAttribute('startOffset', '50%');
-    tp.textContent = txt;
-    t.appendChild(tp); gLbl.appendChild(path); gLbl.appendChild(t);
+    t.setAttribute('class', 'pl'); t.setAttribute('dy', '.35em');
+    t.setAttribute('x', rm * Math.sin(am)); t.setAttribute('y', -rm * Math.cos(am));
+    t.setAttribute('fill', lum(col) > 0.55 ? '#0b0f14' : '#ffffff');
+    t.textContent = pct(n.value / focus.value); t._n = n;
+    gLbl.appendChild(t);
   });
 }
 
 function go(f, dur) {
   focus = f; rings = Math.max(1, Math.min(2, f.h));
-  gLbl.innerHTML = ''; tip.style.display = 'none'; setCenter();
+  gLbl.innerHTML = ''; hovering = null; legend(); center();
   all.forEach(n => {
     n.t = target(n, f, rings); n.s = Object.assign({}, n.cur);
+    n.el.classList.remove('dim');
     if (n.t.vis) n.el.style.fill = colorOf(n, f);
     n.el.style.pointerEvents = n.t.vis ? 'auto' : 'none';
   });
@@ -449,7 +495,7 @@ def synthese_tab():
     levels = ["Enveloppe", "Classe"] if order.startswith("Enveloppe") else ["Classe", "Enveloppe"]
     path = (["Client"] if (multi and scope == "Tous les clients") else []) + levels + ["Libellé"]
 
-    components.html(build_sunburst_html(data, path, "Portefeuille", height=700), height=710)
+    components.html(build_sunburst_html(data, path, "Portefeuille", height=540), height=550)
 
     tbl = (data.groupby("Classe", as_index=False)
            .agg(Encours=("Valeur_actuelle", "sum"), PV=("Plus_value", "sum"))
