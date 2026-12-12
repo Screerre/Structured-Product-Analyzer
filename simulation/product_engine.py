@@ -23,8 +23,15 @@ class ProductEngine:
 
     "accrued"     ATHENA. Rien n'est verse en cours de vie. Le coupon est
                   capitalise et n'est verse qu'a la SORTIE : rappel anticipe, ou
-                  terme si le sous-jacent est au-dessus de la barriere de capital.
+                  terme si le sous-jacent est au-dessus de la barriere de GAIN.
                   En cas de perte au terme, AUCUN coupon n'est verse.
+
+                  A l'echeance, trois zones (barriere de capital K, barriere de
+                  gain G, avec K <= G) :
+                      niveau >= G        : capital + coupons capitalises
+                      K <= niveau < G    : capital rembourse, sans gain
+                      niveau < K         : perte en capital, sans coupon
+                  Sans barriere de gain renseignee, G = K (comportement historique).
 
                   Ne pas simuler un Athena avec un Phoenix a barriere quasi nulle :
                   les trajectoires perdantes conserveraient les coupons encaisses
@@ -68,6 +75,14 @@ class ProductEngine:
         prob_alive_before = np.zeros(n_dates)
         barrier_path = np.full(n_dates, np.nan)
 
+        # Barriere de versement du gain a l'echeance (Athena). Par defaut : celle du capital.
+        gain_bar = None
+        if cap:
+            gain_bar = getattr(cap, "gain_barrier", None)
+            if gain_bar is None:
+                gain_bar = cap.barrier
+            gain_bar = max(float(gain_bar), cap.barrier)   # le gain ne peut pas commencer sous la perte
+
         for k, ev in enumerate(calendar.events):
             t = ev.time_year
             w = ratio[:, k]
@@ -100,7 +115,11 @@ class ProductEngine:
 
             # ---------------- AUTOCALL ----------------
             if ev.is_autocall:
-                bar = max(auto.barrier - auto.step_down * (t - first_call), 0.0)
+                elapsed = t - first_call
+                if getattr(auto, "step_plateau", False):
+                    # Paliers annuels : la barriere ne change qu'aux anniversaires de la 1re constatation
+                    elapsed = float(np.floor(max(elapsed, 0.0) + 1e-6))
+                bar = max(auto.barrier - auto.step_down * elapsed, 0.0)
                 barrier_path[k] = bar
                 called = alive & (w >= bar)
                 prob_recall[k] = called.mean()
@@ -130,9 +149,16 @@ class ProductEngine:
                 status[lost] = "loss"
 
                 if accrued:
-                    coupons[protected] = acc
-                    payoff[protected] = 1.0 + acc
-                    pv[protected] += (1.0 + acc) * disc
+                    # Gain verse seulement au-dessus de la barriere de gain ; entre les deux
+                    # barrieres, le capital est rendu sans coupon.
+                    g = protected if gain_bar is None else (protected & (wT >= gain_bar))
+                    nogain = protected & ~g
+                    coupons[g] = acc
+                    payoff[g] = 1.0 + acc
+                    pv[g] += (1.0 + acc) * disc
+                    coupons[nogain] = 0.0
+                    payoff[nogain] = 1.0
+                    pv[nogain] += 1.0 * disc
                     # Perte au terme : le coupon capitalise n'est jamais verse.
                     coupons[lost] = 0.0
                     payoff[lost] = wT[lost]
