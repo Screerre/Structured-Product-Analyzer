@@ -38,9 +38,10 @@ Cles :
 - premiere_constatation_rappel_ans : premiere date possible de rappel anticipe, en annees depuis la date de constatation initiale (ex. 1 ou 0.5)
 - step_down : true si la barriere de rappel diminue au fil du temps pendant la vie du produit, sinon false
 - step_down_pts_par_an : baisse de la barriere de rappel en points de pourcentage PAR AN (ex. 5), null s'il n'y a pas de step-down
+- step_down_paliers_annuels : true si la barriere de rappel baisse par paliers a chaque anniversaire (ex. 100 % la premiere annee, puis 97 %, puis 94 %...), false si elle baisse progressivement a chaque date de constatation, null s'il n'y a pas de step-down ou si ce n'est pas precise
 - protection_capital : true s'il existe une protection du capital a l'echeance (barriere, ou capital garanti), false si le capital est entierement expose a la baisse du sous-jacent sans aucune protection, null si le document ne le precise pas
 - barriere_capital_pct : seuil en dessous duquel le capital est perdu a l'echeance, en % du niveau initial (ex. 60 si le capital est rembourse tant que l'indice ne baisse pas de plus de 40%). Mets 0 si le capital est integralement garanti. null s'il n'y a pas de protection ou si ce n'est pas precise.
-- barriere_gain_echeance_pct : seuil de l'indice a l'echeance au-dessus duquel le gain final est verse, en % du niveau initial (ex. 70), null si identique a la barriere de rappel ou non precise
+- barriere_gain_echeance_pct : seuil de l'indice a l'echeance au-dessus duquel le gain final (coupons capitalises) est verse, en % du niveau initial (ex. 67). Si le gain n'est verse que lorsque l'indice est au niveau de la barriere de rappel, recopie cette barriere (ex. 100). null si non precise
 - decrement_points_par_an : prelevement annuel en POINTS d'indice, uniquement si la brochure indique un decrement fixe en points (ex. "50 points"). Recopie le nombre tel qu'il est ecrit, sans le convertir. Si le decrement est exprime en pourcentage (ex. 5 % par an), ou s'il n'y a pas de decrement, mets null
 - famille_produit : "autocall" (remboursement anticipe AUTOMATIQUE quand le sous-jacent est au-dessus d'une barriere a une date de constatation), "rappel_emetteur" (l'emetteur decide de rembourser ou non, produit callable, avec preavis), "rappel_coupons_cible" (remboursement anticipe quand la somme des coupons verses atteint un objectif, type target), "reverse_convertible" (coupon fixe, pas de rappel automatique, remboursement en titres ou en cash selon le niveau final), "capital_garanti" (capital garanti, pas de rappel automatique) ou "autre"
 - type_sous_jacent : "indice_actions", "action", "panier_pondere" (plusieurs valeurs ponderees formant un seul indice), "worst_of" (la performance retenue est celle de la pire valeur du panier), "taux" (TEC, CMS, Euribor, swap...) ou "autre"
@@ -181,6 +182,7 @@ def clean(raw: dict) -> dict:
         "premiere_constatation_rappel_ans": _num(raw.get("premiere_constatation_rappel_ans"), 0.0, 40),
         "step_down": step_down,
         "step_down_pts_par_an": sd_pts,
+        "step_down_paliers_annuels": _bool(raw.get("step_down_paliers_annuels")) if step_down is not False else None,
         "protection_capital": protection,
         "barriere_capital_pct": barrier_cap,
         "barriere_gain_echeance_pct": _num(raw.get("barriere_gain_echeance_pct"), 0, 200),
@@ -249,12 +251,21 @@ def apply_to_state(prefix: str, d: dict):
     ss[f"{prefix}_usd"] = usd
     if usd and d["step_down_pts_par_an"] is not None:
         ss[f"{prefix}_sd_pct"] = float(d["step_down_pts_par_an"])
+    ss[f"{prefix}_sdp"] = bool(usd and d.get("step_down_paliers_annuels"))
 
     # Protection du capital : seulement si la brochure le precise
     if d["protection_capital"] is not None:
         ss[f"{prefix}_kon"] = d["protection_capital"]
     if d["barriere_capital_pct"] is not None:
         ss[f"{prefix}_kbar_pct"] = float(d["barriere_capital_pct"])
+
+    # Barriere de gain a l'echeance (Athena) : cochee seulement si elle differe de la barriere de capital
+    gb = d.get("barriere_gain_echeance_pct")
+    cb = d.get("barriere_capital_pct")
+    ss[f"{prefix}_gon"] = bool(gb is not None and d["type_coupon"] == "accrued"
+                               and (cb is None or gb > cb + 1e-9))
+    if gb is not None:
+        ss[f"{prefix}_gbar_pct"] = float(gb)
 
 
 def _summary_rows(d: dict):
@@ -270,6 +281,7 @@ def _summary_rows(d: dict):
         ("premiere_constatation_rappel_ans", "1re constatation de rappel", "{:g} an"),
         ("step_down", "Step-down", "{}"),
         ("step_down_pts_par_an", "Step-down", "{:g} pts/an"),
+        ("step_down_paliers_annuels", "Step-down par paliers annuels", "{}"),
         ("protection_capital", "Protection du capital", "{}"),
         ("barriere_capital_pct", "Barrière de capital", "{:g} %"),
         ("barriere_gain_echeance_pct", "Barrière du gain à l'échéance", "{:g} %"),
