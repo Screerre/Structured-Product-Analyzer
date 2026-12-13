@@ -2,8 +2,10 @@ from dataclasses import dataclass
 from typing import List
 from core.product import StructuredProduct
 
-FREQ_STEP = {"monthly": 1/12, "quarterly": 0.25, "semiannual": 0.5, "annual": 1.0}
-FREQ_LABEL = {"monthly":"Mensuelle","quarterly":"Trimestrielle","semiannual":"Semestrielle","annual":"Annuelle"}
+# 252 jours de bourse par an : la constatation quotidienne observe chaque jour ouvre
+FREQ_STEP = {"daily": 1/252, "monthly": 1/12, "quarterly": 0.25, "semiannual": 0.5, "annual": 1.0}
+FREQ_LABEL = {"daily": "Quotidienne", "monthly": "Mensuelle", "quarterly": "Trimestrielle",
+              "semiannual": "Semestrielle", "annual": "Annuelle"}
 
 
 @dataclass
@@ -29,12 +31,14 @@ class CalendarBuilder:
         step = FREQ_STEP[product.frequency]
         first_call = product.autocall.first_call_year if product.autocall else 0.0
 
-        # grille reguliere jusqu'a maturite incluse
+        # grille reguliere jusqu'a maturite incluse (index entier : pas de derive en quotidien)
         times = []
-        t = step
+        i = 1
+        t = round(i * step, 6)
         while t < maturity - 1e-9:
-            times.append(round(t, 6))
-            t += step
+            times.append(t)
+            i += 1
+            t = round(i * step, 6)
         times.append(maturity)
 
         events = []
