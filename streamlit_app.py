@@ -1,3 +1,5 @@
+import re
+
 import streamlit as st
 import numpy as np
 import pandas as pd
@@ -23,10 +25,11 @@ PRESET_KEYS = list(PRESET_TICKERS.keys())
 SD_PERIODS = {"Chaque mois": 1 / 12, "Chaque trimestre": 0.25, "Chaque semestre": 0.5, "Chaque année": 1.0}
 SD_DEFAULT = "Chaque année"
 
-NATURES = ["conditional", "accrued", "guaranteed"]
+NATURES = ["conditional", "accrued", "reserve", "guaranteed"]
 NATURE_LABEL = {
     "conditional": "Phoenix (coupon conditionnel en cours de vie)",
     "accrued": "Athena (coupon capitalisé, versé à la sortie)",
+    "reserve": "Mis en réserve (coupons versés à la sortie, type Target)",
     "guaranteed": "Garanti",
 }
 
@@ -80,12 +83,15 @@ def show_approx(prefix: str):
         st.warning("Résultat approximatif sur ces points :\n\n" + "\n".join(f"- {m}" for m in a["approx"]))
 
 
-def expected_return(r: float) -> float:
+def expected_return(r: float, spec: dict | None = None):
     """
     Rendement attendu du sous-jacent sous la mesure reelle (CAPM) :
     taux sans risque + prime de risque actions, avec un beta de 1 (indice large).
     Calcule automatiquement, non modifiable.
     """
+    if spec and spec.get("mode") == "rate":
+        st.caption("Taux simulé par son modèle à retour à la moyenne : pas de prime de risque actions.")
+        return None
     mu = r + PRIME_RISQUE
     st.metric("Rendement attendu du sous-jacent", f"{mu*100:.1f}% /an")
     st.caption(f"Taux sans risque {r*100:.1f}% + prime de risque actions {PRIME_RISQUE*100:.1f}%.")
@@ -102,17 +108,42 @@ def outcome_shares(res):
 # ==================================================================
 # Formulaire produit
 # ==================================================================
+def _parse_dates(txt: str) -> list:
+    """« 2 ; 4 » ou « 2 4 » -> [2.0, 4.0]. La virgule est un séparateur décimal (2,5 = 2.5)."""
+    out = []
+    for tok in re.split(r"[;\s]+", str(txt or "").strip()):
+        tok = tok.strip().replace(",", ".").rstrip(".")
+        if not tok:
+            continue
+        try:
+            out.append(float(tok))
+        except ValueError:
+            return []
+    return sorted(set(out))
+
+
 def product_form(prefix: str, defaults: dict):
     """Formulaire produit. Retourne (product, spec, r, spot, name)."""
+    ss = st.session_state
     st.markdown(f"#### {defaults['title']}")
     brochure_uploader(prefix)
 
     spec = underlying_form(prefix, default_vol=defaults["vol"])
+    is_rate = spec.get("mode") == "rate"
     name = spec.get("name") or "Sous-jacent"
+    fam = ss.get(f"{prefix}_fam") if ss.get(f"{prefix}_pdf_data") else None
 
     st.divider()
     c3, c4 = st.columns(2)
-    spot = field(c3, "Niveau initial", f"{prefix}_spot", 100.0, step=1.0, min_value=0.01)
+    if is_rate:
+        lvl = field(c3, "Niveau actuel du taux (%)", f"{prefix}_ratelvl", 0.0, step=0.05, min_value=-1.0)
+        spot = float(lvl)
+        if spot <= 0:
+            spec["ready"] = False
+            spec["block_msg"] = ("Saisis le niveau actuel du taux de référence : l'outil ne le devine jamais "
+                                 "et ne le remplit pas avec une valeur de marché.")
+    else:
+        spot = field(c3, "Niveau initial", f"{prefix}_spot", 100.0, step=1.0, min_value=0.01)
     r = field(c4, "Taux sans risque (%)", f"{prefix}_r_pct", 2.5, step=0.1) / 100.0
 
     # Decrement en POINTS : il est exprime dans l'unite de l'indice reel (50 points sur un indice
@@ -141,21 +172,41 @@ def product_form(prefix: str, defaults: dict):
         st.caption(f"Décrément appliqué : {_dr * 100:.2f} % par an (champ saisi en fraction : "
                    f"0,0316 pour 3,16 %).")
 
-    # Produit hors perimetre (taux, callable, target, worst-of...) : aucun calcul
-    _assess = st.session_state.get(f"{prefix}_assess")
+    # Produit hors perimetre : aucun calcul
+    _assess = ss.get(f"{prefix}_assess")
     if _assess and _assess["level"] == "bloque":
         msg = "Produit non modélisé : " + " ".join(_assess["blocking"])
         spec["ready"] = False
         spec["block_msg"] = (spec.get("block_msg") + " " if spec.get("block_msg") else "") + msg
 
+    # ---------------- Calendrier ----------------
     c5, c6 = st.columns(2)
     init_state(f"{prefix}_mat", float(defaults["maturity"]))
     maturity = c5.number_input("Maturité (ans)", step=0.25, format="%.2f", key=f"{prefix}_mat")
     init_state(f"{prefix}_freq", "annual")
     frequency = c6.selectbox("Constatation", list(FREQ_LABEL.keys()),
                              format_func=lambda k: FREQ_LABEL[k], key=f"{prefix}_freq")
+    custom_times = None
+    if frequency == "custom":
+        init_state(f"{prefix}_dates_txt", "2 ; 4")
+        txt = st.text_input("Dates de constatation (années, séparées par des points-virgules)",
+                            key=f"{prefix}_dates_txt",
+                            help="Ex. « 2 ; 4 » : rappel possible à 2 ans et 4 ans. L'échéance s'ajoute toute seule.")
+        custom_times = [x for x in _parse_dates(txt) if 0 < x < float(maturity)]
+        if not custom_times:
+            spec["ready"] = False
+            spec["block_msg"] = ((spec.get("block_msg") + " ") if spec.get("block_msg") else "") + \
+                "Saisis au moins une date de constatation comprise entre 0 et la maturité."
+    else:
+        keep(f"{prefix}_dates_txt", "2 ; 4")
     start = st.date_input("Date de lancement", value=date.today(), key=f"{prefix}_start")
 
+    if frequency == "custom":
+        step = float(maturity) / (len(custom_times or []) + 1)      # pas moyen, pour un coupon par constatation
+    else:
+        step = FREQ_STEP[frequency]
+
+    # ---------------- Coupon ----------------
     st.caption("Coupon")
     c7, c8 = st.columns(2)
     crate_annual = field(c7, "Coupon annuel (%)", f"{prefix}_cr_pct",
@@ -163,90 +214,243 @@ def product_form(prefix: str, defaults: dict):
     init_state(f"{prefix}_cnat", "conditional")
     cnat = c8.selectbox("Nature", NATURES, format_func=lambda x: NATURE_LABEL[x],
                         key=f"{prefix}_cnat")
-    step = FREQ_STEP[frequency]
     crate_period = crate_annual * step
 
     if cnat == "accrued":
         n_per = max(int(round(float(maturity) / step)), 1)
         st.caption(f"Athena : rien n'est versé en cours de vie. À la sortie, le porteur "
-                   f"reçoit 100% + {crate_period*100:.3f}% par constatation écoulée. "
-                   f"Gain maximal au terme : {(1 + crate_period*n_per)*100:.1f}%. "
+                   f"reçoit 100% + {crate_annual*100:g}% par année écoulée. "
+                   f"Gain maximal au terme : {(1 + crate_annual*float(maturity))*100:.1f}%. "
                    f"En cas de perte au terme, aucun coupon n'est versé.")
+    elif cnat == "reserve":
+        st.caption(f"Coupons mis en réserve : {crate_period*100:.3f}% ajoutés à chaque constatation, versés à la "
+                   f"sortie (rappel ou échéance).")
+    elif frequency == "custom":
+        st.caption(f"Dates précises : {crate_period*100:.3f}% par constatation (taux annuel x durée moyenne entre dates).")
     else:
         st.caption(f"Soit {crate_period*100:.3f}% versé à chaque constatation "
                    f"({FREQ_LABEL[frequency].lower()}, {round(1/step)}/an).")
 
-    if cnat == "conditional":
+    # Sens de la condition : « niveau >= seuil » (cas courant) ou « niveau <= seuil » (nombreux produits de taux)
+    init_state(f"{prefix}_dir", "below" if is_rate else "above")
+    if is_rate or ss.get(f"{prefix}_dir") == "below":
+        direction = st.selectbox("Condition du coupon et du rappel", ["below", "above"],
+                                 format_func=lambda k: "Taux ≤ seuil" if k == "below" else "Taux ≥ seuil",
+                                 key=f"{prefix}_dir") if is_rate else \
+            st.selectbox("Condition du coupon et du rappel", ["above", "below"],
+                         format_func=lambda k: "Niveau ≥ seuil (cas courant)" if k == "above" else "Niveau ≤ seuil",
+                         key=f"{prefix}_dir")
+    else:
+        direction = "above"
+        keep(f"{prefix}_dir", "above")
+
+    cbar_unit = "taux, %" if is_rate else "%"
+    gnb = 0
+    cbev, cbstep, cbper = False, 0.0, 0.0
+    if cnat in ("conditional", "reserve"):
         c9, c10 = st.columns(2)
-        cbar = field(c9, "Barr. coupon (%)", f"{prefix}_cbar_pct", 70.0, step=1.0,
-                     min_value=0.0) / 100.0
-        init_state(f"{prefix}_cmem", True)
-        cmem = c10.checkbox("Mémoire", key=f"{prefix}_cmem")
-    else:
-        # Sans coupon conditionnel, barriere de coupon et memoire n'existent pas : champs masques
-        cbar = float(keep(f"{prefix}_cbar_pct", 70.0)) / 100.0
-        cmem = bool(keep(f"{prefix}_cmem", True))
-
-    st.caption("Rappel & protection")
-    c11, c12 = st.columns(2)
-    abar = field(c11, "Barr. rappel (%)", f"{prefix}_abar_pct", 100.0, step=1.0,
-                 min_value=0.0) / 100.0
-    init_state(f"{prefix}_fc", 1.0)
-    fcall = c12.number_input("1re constat. (an)", step=0.25, format="%.2f", key=f"{prefix}_fc")
-    c13, c14 = st.columns(2)
-    init_state(f"{prefix}_usd", bool(defaults["stepdown"]))
-    usd = c13.checkbox("Step-down", key=f"{prefix}_usd")
-    if usd:
-        sd = field(c14, "Step-down (points par palier)", f"{prefix}_sd_pct", 5.0, step=0.5,
-                   min_value=0.0) / 100.0
-        init_state(f"{prefix}_sdper", SD_DEFAULT)
-        sd_label = st.selectbox("Périodicité du step-down", list(SD_PERIODS.keys()), key=f"{prefix}_sdper",
-                                help="Fréquence à laquelle la barrière de rappel baisse du montant ci-dessus.")
-        sd_period = SD_PERIODS[sd_label]
-        st.caption(f"La barrière de rappel perd {sd * 100:g} points {sd_label.lower()}, "
-                   f"soit {sd * 100 / sd_period:g} points par an.")
-    else:
-        sd = float(keep(f"{prefix}_sd_pct", 5.0)) / 100.0
-        keep(f"{prefix}_sdper", SD_DEFAULT)
-        sd_period = 0.0
-    init_state(f"{prefix}_kon", True)
-    kon = st.checkbox("Protection du capital", key=f"{prefix}_kon")
-    if kon:
-        kbar = field(st, "Barr. protection capital (%)", f"{prefix}_kbar_pct", 60.0, step=1.0,
-                     min_value=0.0) / 100.0
-    else:
-        keep(f"{prefix}_kbar_pct", 60.0)
-        kbar = 1.0
-        st.caption("Sans protection : toute baisse du sous-jacent à l'échéance est supportée par le porteur.")
-
-    # Barriere de versement du gain a l'echeance (Athena) : distincte de la barriere de perte
-    gain_bar = None
-    if kon and cnat == "accrued":
-        init_state(f"{prefix}_gon", False)
-        gon = st.checkbox("Barrière de gain distincte de la barrière de perte", key=f"{prefix}_gon")
-        if gon:
-            gbar = field(st, "Barr. versement du gain à l'échéance (%)", f"{prefix}_gbar_pct", 100.0,
-                         step=1.0, min_value=0.0) / 100.0
-            if gbar < kbar:
-                st.caption(f"Cette barrière est ramenée à {kbar * 100:g} %, le gain ne peut pas commencer "
-                           f"sous la barrière de perte.")
-            else:
-                gain_bar = gbar
-                st.caption(f"À l'échéance : sous {kbar * 100:g} % perte en capital ; entre {kbar * 100:g} % et "
-                           f"{gbar * 100:g} % capital rendu sans gain ; à partir de {gbar * 100:g} % capital + gain.")
+        if is_rate:
+            cbar_abs = field(c9, f"Seuil coupon ({cbar_unit})", f"{prefix}_cbar_rate", 4.0, step=0.05)
+            cbar = (cbar_abs / spot) if spot > 0 else 0.0
         else:
-            keep(f"{prefix}_gbar_pct", 100.0)
+            cbar = field(c9, "Barr. coupon (%)", f"{prefix}_cbar_pct", 70.0, step=1.0,
+                         min_value=0.0) / 100.0
+        if cnat == "conditional":
+            init_state(f"{prefix}_cmem", True)
+            cmem = c10.checkbox("Mémoire", key=f"{prefix}_cmem")
+        else:
+            cmem = False
+            keep(f"{prefix}_cmem", True)
+        init_state(f"{prefix}_gnb", 0)
+        gnb = int(st.number_input("Premiers coupons garantis (nombre de constatations)", min_value=0, step=1,
+                                  key=f"{prefix}_gnb",
+                                  help="Nombre de premières constatations dont le coupon est versé sans condition."))
+        if not is_rate:
+            init_state(f"{prefix}_cbev", False)
+            cbev = st.checkbox("Barrière de coupon évolutive (escalier)", key=f"{prefix}_cbev")
+            if cbev:
+                d1, d2 = st.columns(2)
+                cbstep = field(d1, "Variation par palier (points)", f"{prefix}_cbstep", 5.0, step=0.5) / 100.0
+                init_state(f"{prefix}_cbper", SD_DEFAULT)
+                cbper_lab = d2.selectbox("Périodicité", list(SD_PERIODS.keys()), key=f"{prefix}_cbper")
+                cbper = SD_PERIODS[cbper_lab]
+                st.caption("Valeur positive : la barrière baisse à chaque palier. Négative : elle monte (escalier).")
+            else:
+                keep(f"{prefix}_cbstep", 5.0)
+                keep(f"{prefix}_cbper", SD_DEFAULT)
     else:
-        keep(f"{prefix}_gon", False)
-        keep(f"{prefix}_gbar_pct", 100.0)
+        # Coupon garanti ou capitalise : pas de barriere de coupon, de memoire ni de coupons garantis
+        cbar = float(keep(f"{prefix}_cbar_pct", 70.0)) / 100.0
+        keep(f"{prefix}_cbar_rate", 4.0)
+        cmem = bool(keep(f"{prefix}_cmem", True))
+        keep(f"{prefix}_gnb", 0)
+        keep(f"{prefix}_cbev", False)
+        keep(f"{prefix}_cbstep", 5.0)
+        keep(f"{prefix}_cbper", SD_DEFAULT)
+
+    # ---------------- Rappel ----------------
+    st.caption("Rappel & protection")
+    init_state(f"{prefix}_norec", False)
+    norec = st.checkbox("Pas de rappel anticipé", key=f"{prefix}_norec",
+                        help="Reverse convertible, produit à capital garanti sans rappel.")
+    abar = 1.0
+    fcall = float(maturity) + 1.0
+    sd, sd_period, usd = 0.0, 0.0, False
+    schedule = None
+    target = None
+    if not norec:
+        tgt_allowed = cnat in ("reserve", "conditional")
+        init_state(f"{prefix}_tgt_on", cnat == "reserve")
+        tgt_on = tgt_allowed and st.checkbox("Rappel dès que la somme des coupons atteint une cible",
+                                             key=f"{prefix}_tgt_on")
+        if tgt_on:
+            target = field(st, "Cible de coupons cumulés (%)", f"{prefix}_tgt_pct", 12.4, step=0.1,
+                           min_value=0.1) / 100.0
+        else:
+            keep(f"{prefix}_tgt_pct", 12.4)
+        c11, c12 = st.columns(2)
+        if not tgt_on:
+            if is_rate:
+                lab = ("Seuil de rappel de l'émetteur (taux de marché ≤, %)" if fam == "rappel_emetteur"
+                       else f"Seuil de rappel ({cbar_unit})")
+                abar_abs = field(c11, lab, f"{prefix}_abar_rate", 4.0, step=0.05)
+                abar = (abar_abs / spot) if spot > 0 else 1.0
+                keep(f"{prefix}_abar_pct", 100.0)
+            else:
+                abar = field(c11, "Barr. rappel (%)", f"{prefix}_abar_pct", 100.0, step=1.0,
+                             min_value=0.0) / 100.0
+                keep(f"{prefix}_abar_rate", 4.0)
+        init_state(f"{prefix}_fc", 1.0)
+        fcall = c12.number_input("1re constat. (an)", step=0.25, format="%.2f", key=f"{prefix}_fc")
+        if not tgt_on and not is_rate:
+            c13, c14 = st.columns(2)
+            init_state(f"{prefix}_sched_on", False)
+            by_date = c13.checkbox("Barrières de rappel date par date", key=f"{prefix}_sched_on")
+            if by_date:
+                init_state(f"{prefix}_sched_df", pd.DataFrame({"À partir de l'année": [1.0, 3.0],
+                                                                "Barrière de rappel (%)": [100.0, 90.0]}))
+                ed = st.data_editor(ss[f"{prefix}_sched_df"], num_rows="dynamic", use_container_width=True,
+                                    key=f"{prefix}_sched_ed")
+                ss[f"{prefix}_sched_df"] = ed
+                rows = []
+                for a_, p_ in zip(pd.to_numeric(ed.iloc[:, 0], errors="coerce"),
+                                  pd.to_numeric(ed.iloc[:, 1], errors="coerce")):
+                    if pd.notna(a_) and pd.notna(p_):
+                        rows.append((float(a_), float(p_) / 100.0))
+                schedule = sorted(rows) or None
+                st.caption("À chaque date, la barrière appliquée est celle de la dernière ligne dont l'année "
+                           "est atteinte.")
+            else:
+                keep(f"{prefix}_sched_df", pd.DataFrame({"À partir de l'année": [1.0, 3.0],
+                                                         "Barrière de rappel (%)": [100.0, 90.0]}))
+                init_state(f"{prefix}_usd", bool(defaults["stepdown"]))
+                usd = c14.checkbox("Step-down", key=f"{prefix}_usd")
+                if usd:
+                    sd = field(st, "Step-down (points par palier)", f"{prefix}_sd_pct", 5.0, step=0.5,
+                               min_value=0.0) / 100.0
+                    init_state(f"{prefix}_sdper", SD_DEFAULT)
+                    sd_label = st.selectbox("Périodicité du step-down", list(SD_PERIODS.keys()),
+                                            key=f"{prefix}_sdper",
+                                            help="Fréquence à laquelle la barrière de rappel baisse du montant ci-dessus.")
+                    sd_period = SD_PERIODS[sd_label]
+                    st.caption(f"La barrière de rappel perd {sd * 100:g} points {sd_label.lower()}, "
+                               f"soit {sd * 100 / sd_period:g} points par an.")
+                else:
+                    keep(f"{prefix}_sd_pct", 5.0)
+                    keep(f"{prefix}_sdper", SD_DEFAULT)
+        else:
+            keep(f"{prefix}_sched_on", False)
+            keep(f"{prefix}_usd", bool(defaults["stepdown"]))
+            keep(f"{prefix}_sd_pct", 5.0)
+            keep(f"{prefix}_sdper", SD_DEFAULT)
+    else:
+        for k_, v_ in ((f"{prefix}_tgt_on", False), (f"{prefix}_tgt_pct", 12.4), (f"{prefix}_abar_pct", 100.0),
+                       (f"{prefix}_abar_rate", 4.0), (f"{prefix}_fc", 1.0), (f"{prefix}_sched_on", False),
+                       (f"{prefix}_usd", bool(defaults["stepdown"])), (f"{prefix}_sd_pct", 5.0),
+                       (f"{prefix}_sdper", SD_DEFAULT)):
+            keep(k_, v_)
+        st.caption("Aucun rappel anticipé : le produit va à l'échéance.")
+
+    # ---------------- Capital ----------------
+    gain_bar = None
+    part, part_cap, floor = 0.0, None, None
+    if is_rate:
+        # Produit de taux : capital garanti a l'echeance (les produits avec perte en capital ne sont pas geres)
+        kbar = 0.0
+        for k_, v_ in ((f"{prefix}_kon", True), (f"{prefix}_kbar_pct", 60.0), (f"{prefix}_gon", False),
+                       (f"{prefix}_gbar_pct", 100.0), (f"{prefix}_floor_on", False), (f"{prefix}_floor_pct", 80.0),
+                       (f"{prefix}_part_on", False), (f"{prefix}_part_pct", 100.0), (f"{prefix}_pcap_on", False),
+                       (f"{prefix}_pcap_pct", 50.0)):
+            keep(k_, v_)
+        st.caption("Produit de taux : capital remboursé à l'échéance quel que soit le niveau du taux.")
+    else:
+        init_state(f"{prefix}_kon", True)
+        kon = st.checkbox("Protection du capital", key=f"{prefix}_kon")
+        if kon:
+            kbar = field(st, "Barr. protection capital (%)", f"{prefix}_kbar_pct", 60.0, step=1.0,
+                         min_value=0.0) / 100.0
+        else:
+            keep(f"{prefix}_kbar_pct", 60.0)
+            kbar = 1.0
+            st.caption("Sans protection : toute baisse du sous-jacent à l'échéance est supportée par le porteur.")
+
+        # Plancher de remboursement
+        init_state(f"{prefix}_floor_on", False)
+        if st.checkbox("Remboursement minimal à l'échéance (plancher)", key=f"{prefix}_floor_on",
+                       help="Ex. 80 % : la perte en capital est limitée à 20 % quelle que soit la baisse."):
+            floor = field(st, "Remboursement minimal (%)", f"{prefix}_floor_pct", 80.0, step=1.0,
+                          min_value=0.0) / 100.0
+        else:
+            keep(f"{prefix}_floor_pct", 80.0)
+
+        # Participation a la hausse
+        init_state(f"{prefix}_part_on", False)
+        if st.checkbox("Participation à la hausse à l'échéance", key=f"{prefix}_part_on"):
+            part = field(st, "Taux de participation (%)", f"{prefix}_part_pct", 100.0, step=5.0,
+                         min_value=0.0) / 100.0
+            init_state(f"{prefix}_pcap_on", False)
+            if st.checkbox("Plafonner le gain de la participation", key=f"{prefix}_pcap_on"):
+                part_cap = field(st, "Gain maximal de la participation (%)", f"{prefix}_pcap_pct", 50.0, step=5.0,
+                                 min_value=0.0) / 100.0
+            else:
+                keep(f"{prefix}_pcap_pct", 50.0)
+            st.caption("À l'échéance, la participation remplace le gain capitalisé ou la réserve de coupons.")
+        else:
+            keep(f"{prefix}_part_pct", 100.0)
+            keep(f"{prefix}_pcap_on", False)
+            keep(f"{prefix}_pcap_pct", 50.0)
+
+        # Barriere de versement du gain a l'echeance (Athena) : distincte de la barriere de perte
+        if kon and cnat == "accrued":
+            init_state(f"{prefix}_gon", False)
+            gon = st.checkbox("Barrière de gain distincte de la barrière de perte", key=f"{prefix}_gon")
+            if gon:
+                gbar = field(st, "Barr. versement du gain à l'échéance (%)", f"{prefix}_gbar_pct", 100.0,
+                             step=1.0, min_value=0.0) / 100.0
+                if gbar < kbar:
+                    st.caption(f"Cette barrière est ramenée à {kbar * 100:g} %, le gain ne peut pas commencer "
+                               f"sous la barrière de perte.")
+                else:
+                    gain_bar = gbar
+                    st.caption(f"À l'échéance : sous {kbar * 100:g} % perte en capital ; entre {kbar * 100:g} % et "
+                               f"{gbar * 100:g} % capital rendu sans gain ; à partir de {gbar * 100:g} % capital + gain.")
+            else:
+                keep(f"{prefix}_gbar_pct", 100.0)
+        else:
+            keep(f"{prefix}_gon", False)
+            keep(f"{prefix}_gbar_pct", 100.0)
 
     product = StructuredProduct(
-        name=f"Autocall {name}", maturity_years=float(maturity),
+        name=f"Produit {name}", maturity_years=float(maturity),
         underlying=Underlying(name, spec.get("ticker", ""), spot),
-        frequency=frequency, start_date=start.isoformat(),
-        coupon=Coupon(crate_period, cbar, cmem, cnat),
-        autocall=Autocall(True, abar, fcall, sd if usd else 0.0, sd_period if usd else 0.0),
-        capital=CapitalProtection(kbar, True, gain_bar),
+        frequency=frequency, custom_times=custom_times, start_date=start.isoformat(),
+        coupon=Coupon(crate_period, cbar, cmem, cnat,
+                      annual_rate=(crate_annual if cnat == "accrued" else None),
+                      barrier_step=(cbstep if cbev else 0.0), barrier_step_period=(cbper if cbev else 0.0),
+                      direction=direction, guaranteed_periods=gnb),
+        autocall=Autocall(True, abar, fcall, sd if usd else 0.0, sd_period if usd else 0.0,
+                          ([(a_, p_) for a_, p_ in schedule] if schedule else None), direction, target),
+        capital=CapitalProtection(kbar, True, gain_bar, part, part_cap, floor),
     )
     return product, spec, r, spot, name
 
@@ -274,7 +478,7 @@ with tab_one:
     prod, spec, r, spot, name = product_form("S", dict(title="Produit", vol=0.20, maturity=8.0,
                                                        coupon=0.06, stepdown=True))
     n_sims = DAILY_SIMS if prod.frequency == "daily" else N_SIMS
-    drift = expected_return(r)
+    drift = expected_return(r, spec)
 
     if not spec.get("ready", True):
         st.warning(spec.get("block_msg") or "Calibre d'abord le sous-jacent.")
@@ -305,9 +509,18 @@ with tab_one:
 
         with s2:
             st.markdown("**Probabilité de rappel cumulée**")
-            df = an.per_date_table(res, start_date=prod.start_date)
-            cols = [c for c in ["Échéance", "Date", "Rappel cumulé"] if c in df.columns]
-            df = df[cols]
+            try:
+                df = an.per_date_table(res, start_date=prod.start_date)
+                cols = [c for c in ["Échéance", "Date", "Rappel cumulé"] if c in df.columns]
+                df = df[cols]
+            except Exception:
+                # Repli (ex. dates de constatation précises) : table construite à partir des résultats
+                t_ = np.asarray(cal.times, dtype=float)
+                d0_ = pd.Timestamp(prod.start_date) if prod.start_date else pd.Timestamp.today()
+                df = pd.DataFrame({
+                    "Échéance": [f"{x:g} an" for x in t_],
+                    "Date": [(d0_ + pd.Timedelta(days=int(round(x * 365.25)))).strftime("%d/%m/%Y") for x in t_],
+                    "Rappel cumulé": [f"{v:.1f}%" for v in np.cumsum(res["prob_recall"]) * 100]})
             if len(df) > 400:            # constatation quotidienne : une ligne par mois de bourse
                 df = df.iloc[20::21]
             st.dataframe(df, use_container_width=True, hide_index=True,
@@ -334,11 +547,11 @@ with tab_cmp:
     with colA:
         pA, specA, rA, spA, nA = product_form("A", dict(title="Produit A", vol=0.20,
                                                         maturity=8.0, coupon=0.06, stepdown=True))
-        driftA = expected_return(rA)
+        driftA = expected_return(rA, specA)
     with colB:
         pB, specB, rB, spB, nB = product_form("B", dict(title="Produit B", vol=0.22,
                                                         maturity=6.0, coupon=0.05, stepdown=False))
-        driftB = expected_return(rB)
+        driftB = expected_return(rB, specB)
 
     if not (specA.get("ready", True) and specB.get("ready", True)):
         _m = [f"Produit {k} : {sp['block_msg']}" for k, sp in (("A", specA), ("B", specB))
