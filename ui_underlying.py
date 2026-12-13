@@ -8,6 +8,10 @@ Deux modes :
 underlying_form() retourne un `spec` dict que build_simulator() transforme en
 simulateur, indifferemment MarketSimulator ou BasketSimulator (meme interface,
 ProductEngine ne voit aucune difference).
+
+Trois modes : indice unique, panier construit (performance ponderee, worst-of ou best-of) et
+taux de reference (CMS, TEC...). Des niveaux moyennes (fixing initial, niveau observe) sont
+disponibles pour les modes actions.
 """
 from __future__ import annotations
 
@@ -19,12 +23,28 @@ from market.data_provider import PRESET_TICKERS, fetch_market_data
 from market.basket_data import fetch_basket, reconstruct_index, basket_vol
 from simulation.montecarlo import MarketSimulator
 from simulation.basket import BasketSimulator
+from simulation.multi import MultiAssetSimulator
+from simulation.rates import RateSimulator
 
 PRESET_KEYS = list(PRESET_TICKERS.keys())
 LOOKBACKS = {"90 jours": 90, "250 jours (1 an)": 365, "500 jours (2 ans)": 730,
              "1250 jours (5 ans)": 1825}
 REBAL = {"Trimestriel": 0.25, "Mensuel": 1 / 12, "Annuel": 1.0, "Aucun (buy and hold)": None}
 REBAL_PANDAS = {0.25: "Q", 1 / 12: "M", 1.0: "A", None: None}
+
+
+MODES = ["Indice unique", "Panier construit", "Taux"]
+AGGS = ["Pondérée", "Worst-of", "Best-of"]
+AGG_CODE = {"Pondérée": "weighted", "Worst-of": "worst", "Best-of": "best"}
+
+
+def mode_for(utype: str, fam: str | None = None) -> str:
+    """Mode du formulaire correspondant au type de sous-jacent lu (ou choisi)."""
+    if utype == "taux" or fam == "rappel_emetteur":
+        return "Taux"
+    if utype in ("worst_of", "best_of", "panier_pondere"):
+        return "Panier construit"
+    return "Indice unique"
 
 
 def _init(key, default):
@@ -91,13 +111,94 @@ def _refresh_basket(prefix: str):
 
 
 # ==================================================================
+# Niveaux moyennes et taux
+# ==================================================================
+def _averaging_form(prefix: str) -> dict:
+    """Niveau initial moyenne, niveau observe moyenne. Retourne des cles de spec (vide si inutile)."""
+    ss = st.session_state
+    active = bool(ss.get(f"{prefix}_avg_init_on") or ss.get(f"{prefix}_avg_obs_on"))
+    out = {}
+    with st.expander("Niveaux moyennés (fixing initial, niveau observé)", expanded=active):
+        _init(f"{prefix}_avg_init_on", False)
+        if st.checkbox("Niveau initial = moyenne de plusieurs relevés", key=f"{prefix}_avg_init_on"):
+            a, b = st.columns(2)
+            _init(f"{prefix}_avg_init_n", 5)
+            _init(f"{prefix}_avg_init_dur", round(5 / 252, 4))
+            n = int(a.number_input("Nombre de relevés", min_value=2, step=1, key=f"{prefix}_avg_init_n"))
+            dur = float(b.number_input("Étalés sur (années)", min_value=0.001, step=0.01, format="%.4f",
+                                       key=f"{prefix}_avg_init_dur"))
+            out["avg_init"] = (n, dur)
+            st.caption("Exemple : 5 jours ouvrés ≈ 0,0198 an ; 28 relevés hebdomadaires ≈ 0,54 an.")
+        else:
+            keep_state(f"{prefix}_avg_init_n", 5)
+            keep_state(f"{prefix}_avg_init_dur", round(5 / 252, 4))
+        _init(f"{prefix}_avg_obs_on", False)
+        if st.checkbox("Niveau observé = moyenne sur une fenêtre avant chaque date", key=f"{prefix}_avg_obs_on"):
+            a, b = st.columns(2)
+            _init(f"{prefix}_avg_obs_n", 6)
+            _init(f"{prefix}_avg_obs_win", 0.5)
+            _init(f"{prefix}_avg_obs_final", False)
+            n = int(a.number_input("Nombre de relevés", min_value=2, step=1, key=f"{prefix}_avg_obs_n"))
+            win = float(b.number_input("Fenêtre (années)", min_value=0.001, step=0.05, format="%.3f",
+                                       key=f"{prefix}_avg_obs_win"))
+            final_only = st.checkbox("Moyenne appliquée à la dernière date seulement (fixing final)",
+                                     key=f"{prefix}_avg_obs_final")
+            out["avg_obs"] = (n, win, final_only)
+        else:
+            keep_state(f"{prefix}_avg_obs_n", 6)
+            keep_state(f"{prefix}_avg_obs_win", 0.5)
+            keep_state(f"{prefix}_avg_obs_final", False)
+    return out
+
+
+def keep_state(key, default):
+    """Conserve la valeur d'un champ masque (Streamlit efface l'etat d'un widget non affiche)."""
+    v = st.session_state.get(key, default)
+    st.session_state[key] = v
+    return v
+
+
+def _rate_form(prefix: str) -> dict:
+    """
+    Parametres du MODELE de taux. Le niveau actuel du taux est saisi dans le formulaire produit :
+    il n'est jamais deduit ni pre-rempli avec une valeur de marche.
+    """
+    _init(f"{prefix}_rate_name", "Taux de référence")
+    st.text_input("Nom du taux", key=f"{prefix}_rate_name", help="Ex. CMS 10 ans, TEC 10 ans.")
+    a, b = st.columns(2)
+    _init(f"{prefix}_rate_vol", 0.90)
+    _init(f"{prefix}_rate_mr", 0.15)
+    vol = a.number_input("Volatilité du taux (points de % par an)", min_value=0.01, step=0.05, format="%.2f",
+                         key=f"{prefix}_rate_vol",
+                         help="Volatilité ABSOLUE : 0,90 signifie que le taux bouge d'environ 0,90 point de % par an.")
+    mr = b.number_input("Retour à la moyenne (par an)", min_value=0.01, step=0.05, format="%.2f",
+                        key=f"{prefix}_rate_mr")
+    _init(f"{prefix}_rate_mean_on", False)
+    mean = None
+    if st.checkbox("Moyenne de long terme différente du niveau actuel", key=f"{prefix}_rate_mean_on"):
+        _init(f"{prefix}_rate_mean", 3.0)
+        mean = float(st.number_input("Moyenne de long terme du taux (%)", step=0.1, format="%.2f",
+                                     key=f"{prefix}_rate_mean"))
+    else:
+        keep_state(f"{prefix}_rate_mean", 3.0)
+    st.caption("Modèle de taux gaussien à retour à la moyenne. La volatilité et le retour à la moyenne sont des "
+               "paramètres de modèle à calibrer, pas des données de marché. L'actualisation se fait à taux plat.")
+    return {"mode": "rate", "ready": True, "name": st.session_state.get(f"{prefix}_rate_name") or "Taux",
+            "ticker": "", "rate_vol": float(vol), "rate_mr": float(mr), "rate_mean": mean,
+            "dec_pts": 0.0, "dec_rate": 0.0, "vol": float(vol), "div": 0.0}
+
+
+# ==================================================================
 # Formulaire
 # ==================================================================
 def underlying_form(prefix: str, default_vol: float = 0.20) -> dict:
     """Affiche le constructeur de sous-jacent et retourne un `spec`."""
     _init(f"{prefix}_mode", "Indice unique")
-    mode = st.radio("Type de sous-jacent", ["Indice unique", "Panier construit"],
-                    horizontal=True, key=f"{prefix}_mode")
+    mode = st.radio("Type de sous-jacent", MODES, horizontal=True, key=f"{prefix}_mode")
+
+    # ---------------- Mode taux : pas de decrement, pas de moyenne ----------------
+    if mode == "Taux":
+        return _rate_form(prefix)
 
     d1, d2 = st.columns(2)
     _init(f"{prefix}_decpts", 0.0)
@@ -109,6 +210,8 @@ def underlying_form(prefix: str, default_vol: float = 0.20) -> dict:
              "marché baisse, donc quand la barrière de capital est menacée.")
     dec_rate = d2.number_input("Décrément (%/an)", step=0.001, format="%.5f",
                                key=f"{prefix}_decrate", disabled=(dec_pts > 0))
+
+    avg = _averaging_form(prefix)
 
     # ---------------- Mode 1 : ticker unique ----------------
     if mode == "Indice unique":
@@ -140,7 +243,7 @@ def underlying_form(prefix: str, default_vol: float = 0.20) -> dict:
         return {"mode": "single", "ready": bool(str(ticker).strip()), "name": name,
                 "ticker": ticker, "vol": float(vol),
                 "div": 0.0 if (dec_pts or dec_rate) else float(div),
-                "dec_pts": float(dec_pts), "dec_rate": float(dec_rate)}
+                "dec_pts": float(dec_pts), "dec_rate": float(dec_rate), **avg}
 
     # ---------------- Mode 2 : panier ----------------
     _init(f"{prefix}_basket_df", pd.DataFrame({
@@ -149,6 +252,11 @@ def underlying_form(prefix: str, default_vol: float = 0.20) -> dict:
     }))
     _init(f"{prefix}_bwin", "500 jours (2 ans)")
     _init(f"{prefix}_rebal", "Trimestriel")
+    _init(f"{prefix}_agg", "Pondérée")
+    agg_label = st.radio("Performance retenue", AGGS, horizontal=True, key=f"{prefix}_agg",
+                         help="Pondérée : indice reconstitué du panier. Worst-of : la performance de la PIRE "
+                              "valeur à chaque date. Best-of : celle de la meilleure.")
+    agg = AGG_CODE[agg_label]
 
     edited = st.data_editor(
         st.session_state[f"{prefix}_basket_df"], num_rows="dynamic",
@@ -175,7 +283,7 @@ def underlying_form(prefix: str, default_vol: float = 0.20) -> dict:
               on_click=_refresh_basket, args=(prefix,))
 
     res = st.session_state.get(f"{prefix}_basket_res")
-    base_ko = {"mode": "basket", "ready": False, "name": "Panier",
+    base_ko = {"mode": "basket", "ready": False, "name": "Panier", "agg": agg,
                "dec_pts": float(dec_pts), "dec_rate": float(dec_rate)}
     if not res:
         st.info("Renseigne les lignes puis clique sur Calibrer le panier.")
@@ -217,7 +325,19 @@ def underlying_form(prefix: str, default_vol: float = 0.20) -> dict:
                    "la performance d'un indice réellement publié : les constituants "
                    "d'aujourd'hui ont été sélectionnés en connaissant le passé.")
 
-    return {"mode": "basket", "ready": True, "name": "Panier reconstruit",
+    if agg != "weighted":
+        st.caption(f"{agg_label} : la performance retenue à chaque date est celle de la "
+                   f"{'pire' if agg == 'worst' else 'meilleure'} valeur ; les poids et le rebalancement "
+                   f"ne servent pas. La corrélation historique est celle des temps calmes : elle monte "
+                   f"dans les krachs, ce qui joue contre le worst-of.")
+    if agg == "weighted" and avg:
+        st.caption("Avec des niveaux moyennés, le panier pondéré est simulé comme une moyenne pondérée des "
+                   "performances, sans le rebalancement trimestriel : approximation.")
+    ok_dec = not (dec_pts > 0 and (agg != "weighted" or bool(avg)))
+    return {"mode": "basket", "ready": ok_dec, "name": ("Panier " + agg_label.lower()) if agg != "weighted" else "Panier reconstruit",
+            "agg": agg, **avg,
+            **({} if ok_dec else {"block_msg": "Un décrément en points ne s'applique pas à un panier worst-of, best-of ou à niveaux moyennés : "
+                                              "il se définit sur le niveau d'un seul indice."}),
             "ticker": ", ".join(res["tickers"]),
             "weights": w, "vols": res["vols"], "corr": res["corr"], "divs": res["divs"],
             "tickers": res["tickers"],
@@ -241,6 +361,29 @@ def build_simulator(spec: dict, spot: float, r: float, seed=None, drift: float |
     if not spec.get("ready", True):
         raise ValueError("Sous-jacent non calibré.")
 
+    if spec.get("mode") == "rate":
+        return RateSimulator(spot=spot, r=r, sigma=spec["rate_vol"], mean_reversion=spec["rate_mr"],
+                             long_term=spec.get("rate_mean"), seed=seed)
+
+    avg_i, avg_o = spec.get("avg_init"), spec.get("avg_obs")
+    agg = spec.get("agg", "weighted")
+    if spec.get("mode") == "basket" and (agg in ("worst", "best") or avg_i or avg_o):
+        # Worst-of, best-of ou niveaux moyennes : simulateur multi-actifs (niveau agrege = spot x performance)
+        return MultiAssetSimulator(
+            spot=spot, r=r, drift=drift, sigmas=spec["vols"], corr=spec["corr"],
+            aggregation={"worst": "worst", "best": "best"}.get(agg, "average"), weights=spec["weights"],
+            decrement_rate=spec["dec_rate"], decrement_points=spec["dec_pts"],
+            **_avg_kwargs(avg_i, avg_o), steps_per_year=12, seed=seed)
+
+    if spec.get("mode") != "basket" and (avg_i or avg_o):
+        # Indice unique avec niveau initial ou observe moyenne
+        dec = bool(spec.get("dec_pts") or spec.get("dec_rate"))
+        return MultiAssetSimulator(
+            spot=spot, r=r, drift=drift, sigmas=[spec["vol"]], corr=[[1.0]],
+            div_yields=None if dec else [spec["div"]], aggregation="worst",
+            decrement_rate=spec.get("dec_rate", 0.0), decrement_points=spec.get("dec_pts", 0.0),
+            **_avg_kwargs(avg_i, avg_o), steps_per_year=52 if dec else 12, seed=seed)
+
     if spec.get("mode") == "basket":
         return BasketSimulator(
             spot=spot, r=r, drift=drift,
@@ -263,3 +406,15 @@ def build_simulator(spec: dict, spot: float, r: float, seed=None, drift: float |
 
     return MarketSimulator(spot=spot, r=r, sigma=spec["vol"], div_yield=spec["div"],
                            seed=seed, drift=drift)
+
+
+def _avg_kwargs(avg_i, avg_o) -> dict:
+    """Arguments de MultiAssetSimulator pour les niveaux moyennes."""
+    kw = {}
+    if avg_i:
+        n, dur = avg_i
+        kw["initial_avg_times"] = np.linspace(dur / n, dur, int(n))
+    if avg_o:
+        n, win, final_only = avg_o
+        kw.update(avg_points=int(n), avg_window_years=float(win), avg_final_only=bool(final_only))
+    return kw
