@@ -1,60 +1,113 @@
 """
-Upload d'une brochure PDF : lecture par Mistral (OCR) puis extraction des champs
-du produit, qui remplissent le formulaire. Le CGP verifie avant de lancer l'analyse.
+Upload d'une brochure PDF : lecture par Mistral (OCR) puis extraction des caracteristiques du
+produit, qui remplissent le formulaire. Le CGP verifie avant de lancer l'analyse.
 
-Principe : le formulaire doit refleter la brochure. Une information absente de la
-brochure ne laisse pas une ancienne valeur par defaut : le champ est remis a un
-etat neutre (ex. pas de step-down, pas de protection du capital).
+Principe : le formulaire doit refleter la brochure. Une information absente de la brochure ne
+laisse pas une ancienne valeur par defaut : le champ est remis a un etat neutre.
+
+LECTURE PAR BRIQUES
+  La brochure n'est pas rangee dans une « famille de produit » : Mistral recoit le catalogue des
+  briques du registre (registre.py) et renvoie les mecanismes qu'il reconnait, plus ceux qu'il ne
+  reconnait pas. Un mecanisme sans brique est refuse et inscrit au journal : l'outil ne le devine pas.
+
+TROIS GARDE-FOUS
+  1. Controle numerique : le rendement annuel maximal imprime est compare a un majorant recalcule.
+  2. Reformulation en francais : phrases produites par le CODE a partir des seuls champs lus, que le
+     CGP relit face a la brochure.
+  3. Double lecture : un second appel confronte la lecture au texte et liste les ecarts.
+
+CONFIDENTIALITE : seules des brochures commerciales (documents publics) partent chez Mistral. Aucune
+donnee client.
 """
 from __future__ import annotations
 
+import csv
 import json
+import os
 import re
+from datetime import datetime
 
 import pandas as pd
 import streamlit as st
 
-from compat import (FAMILIES, FAMILY_LABEL, UNDERLYINGS, UNDERLYING_LABEL, assess)
+import registre
+from compat import (FAMILIES, FAMILY_LABEL, UNDERLYINGS, UNDERLYING_LABEL, NO_RECALL_FAMILIES,
+                    assess, resume_produit, check_printed_return)
 from core.calendar import FREQ_STEP
 from market.data_provider import PRESET_TICKERS
-from ui_underlying import _refresh_single
+from ui_underlying import _refresh_single, mode_for
 
 MODEL_OCR = "mistral-ocr-latest"
 MODEL_CHAT = "mistral-large-latest"
 MAX_CHARS = 60000
+DOUBLE_LECTURE = True                      # second appel de verification (mettre False pour economiser)
+JOURNAL_FILE = "journal_mecanismes.csv"    # best effort : le disque de Streamlit Cloud n'est pas durable
 
-SYSTEM_PROMPT = """Tu es un assistant qui lit des brochures commerciales de produits structures (autocall) et en extrait les caracteristiques.
+BASE_PROMPT = """Tu es un assistant qui lit des brochures commerciales de produits structures et en extrait les caracteristiques.
 Reponds uniquement par un objet JSON avec exactement les cles ci-dessous. Si une information n'est pas dans le document, mets null. N'invente jamais de valeur.
 
 Cles :
-- sous_jacent : nom de l'indice ou de l'action (ex. "Euro Stoxx 50")
+- sous_jacent : nom de l'indice, de l'action ou du taux (ex. "Euro Stoxx 50", "TEC 10 ans")
 - maturite_ans : duree maximale du produit en annees (nombre)
-- constatations_par_an : nombre de dates de constatation par an (1, 2, 4 ou 12 ; 252 si la constatation est quotidienne)
+- constatations_par_an : nombre de dates de constatation par an (1, 2, 4 ou 12 ; 252 si la constatation est quotidienne), null si les dates sont irregulieres
+- dates_constatation_ans : liste des dates de constatation en annees depuis la constatation initiale quand elles sont IRREGULIERES (ex. [2, 4] pour un rappel possible a 2 ans et 4 ans), sinon null
 - coupon_annuel_pct : coupon exprime en % PAR AN du nominal (ex. 7.2). Si la brochure donne un coupon par periode (ex. 1,80% par trimestre), ramene-le a l'annuel (1,80 x 4 = 7.2).
-- type_coupon : "conditionnel" (coupon verse a chaque date si l'indice est au-dessus de la barriere de coupon, type Phoenix), "capitalise" (gain cumule par periode ecoulee et verse uniquement a la sortie, au rappel ou a l'echeance, type Athena) ou "garanti"
-- barriere_coupon_pct : barriere de versement du coupon en cours de vie, en % du niveau initial (ex. 70), null si le coupon n'est pas conditionnel en cours de vie
-- effet_memoire : true si les coupons non verses sont rattrapes ensuite, false si le coupon est conditionnel sans memoire, null si le coupon n'est pas conditionnel
-- barriere_rappel_pct : barriere de remboursement anticipe automatique, en % du niveau initial (ex. 100)
-- premiere_constatation_rappel_ans : premiere date possible de rappel anticipe, en annees depuis la date de constatation initiale (ex. 1 ou 0.5)
-- step_down : true si la barriere de rappel diminue au fil du temps pendant la vie du produit, sinon false
-- step_down_pts : baisse de la barriere de rappel, en points de pourcentage, A CHAQUE PALIER (ex. 3 si la barriere perd 3 points a chaque palier), null s'il n'y a pas de step-down
-- step_down_periodicite : "mensuelle", "trimestrielle", "semestrielle" ou "annuelle" : frequence a laquelle la barriere baisse de ce montant (ex. "annuelle" si elle perd 3 points chaque annee), null s'il n'y a pas de step-down ou si ce n'est pas precise
-- protection_capital : true s'il existe une protection du capital a l'echeance (barriere, ou capital garanti), false si le capital est entierement expose a la baisse du sous-jacent sans aucune protection, null si le document ne le precise pas
-- barriere_capital_pct : seuil en dessous duquel le capital est perdu a l'echeance, en % du niveau initial (ex. 60 si le capital est rembourse tant que l'indice ne baisse pas de plus de 40%). Mets 0 si le capital est integralement garanti. null s'il n'y a pas de protection ou si ce n'est pas precise.
-- barriere_gain_echeance_pct : seuil de l'indice a l'echeance au-dessus duquel le gain final (coupons capitalises) est verse, en % du niveau initial (ex. 67). Si le gain n'est verse que lorsque l'indice est au niveau de la barriere de rappel, recopie cette barriere (ex. 100). null si non precise
-- decrement_points_par_an : prelevement annuel en POINTS d'indice, uniquement si la brochure indique un decrement fixe en points (ex. "50 points"). Recopie le nombre tel qu'il est ecrit, sans le convertir. Si le decrement est exprime en pourcentage (ex. 5 % par an), ou s'il n'y a pas de decrement, mets null
-- famille_produit : "autocall" (remboursement anticipe AUTOMATIQUE quand le sous-jacent est au-dessus d'une barriere a une date de constatation), "rappel_emetteur" (l'emetteur decide de rembourser ou non, produit callable, avec preavis), "rappel_coupons_cible" (remboursement anticipe quand la somme des coupons verses atteint un objectif, type target), "reverse_convertible" (coupon fixe, pas de rappel automatique, remboursement en titres ou en cash selon le niveau final), "capital_garanti" (capital garanti, pas de rappel automatique) ou "autre"
-- type_sous_jacent : "indice_actions", "action", "panier_pondere" (plusieurs valeurs ponderees formant un seul indice), "worst_of" (la performance retenue est celle de la pire valeur du panier), "taux" (TEC, CMS, Euribor, swap...) ou "autre"
-- barriere_continue : true si la barriere de perte en capital est surveillee pendant toute la vie du produit (chaque jour ou en continu), false si elle n'est regardee qu'a l'echeance, null si ce n'est pas precise
-- decrement_pct_par_an : prelevement annuel exprime en POURCENTAGE du niveau de l'indice (ex. dividende forfaitaire de 3.16 % par an retranche de l'indice), null s'il n'y en a pas ou s'il est exprime en points
+- type_coupon : "conditionnel" (coupon verse a chaque date si le niveau respecte la condition, type Phoenix), "capitalise" (gain cumule par periode ecoulee et verse uniquement a la sortie, type Athena), "mis_en_reserve" (coupons mis de cote puis verses a la sortie) ou "garanti"
+- barriere_coupon_pct : seuil de versement du coupon en cours de vie. En % du niveau initial (ex. 70) pour un produit actions ; pour un produit de taux, le niveau de taux lui-meme (ex. 4.0 pour 4,00 %). null si le coupon n'est pas conditionnel
+- effet_memoire : true si les coupons non verses sont rattrapes ensuite, false si le coupon est conditionnel sans memoire, null sinon
+- barriere_rappel_pct : seuil de remboursement anticipe automatique (meme unite que barriere_coupon_pct)
+- premiere_constatation_rappel_ans : premiere date possible de rappel anticipe, en annees depuis la constatation initiale (ex. 1 ou 0.5)
+- step_down : true si la barriere de rappel diminue regulierement au fil du temps, sinon false
+- step_down_pts : baisse de la barriere de rappel en points de pourcentage A CHAQUE PALIER, null s'il n'y a pas de step-down
+- step_down_periodicite : "mensuelle", "trimestrielle", "semestrielle" ou "annuelle", null si non precise
+- barriere_rappel_par_date : liste d'objets {"annee": nombre, "pct": nombre} quand la barriere de rappel est donnee date par date de maniere non reguliere (ex. [{"annee":2,"pct":105},{"annee":4,"pct":105}]), sinon null
+- barriere_coupon_pas_pts : variation de la barriere de COUPON a chaque palier, en points (positif si elle baisse, NEGATIF si elle monte comme un escalier), null sinon
+- barriere_coupon_pas_periodicite : "mensuelle", "trimestrielle", "semestrielle" ou "annuelle", null sinon
+- protection_capital : true s'il existe une protection du capital a l'echeance, false si le capital est entierement expose, null si non precise
+- barriere_capital_pct : seuil sous lequel le capital est perdu a l'echeance, en % du niveau initial. Mets 0 si le capital est integralement garanti. Si toute baisse entame le capital mais que la perte est plafonnee (ex. « perte limitee a 20 % »), mets 100 ici et 80 dans plancher_remboursement_pct. null sinon
+- plancher_remboursement_pct : remboursement MINIMUM garanti a l'echeance meme en cas de forte baisse (ex. 80 pour « au minimum 80 % du capital »), null sinon
+- participation_pct : taux de participation a la hausse a l'echeance en % (100 si l'investisseur recoit toute la hausse), null s'il n'y a pas de participation
+- plafond_participation_pct : gain maximum permis par la participation, en % du nominal, null sinon
+- barriere_gain_echeance_pct : seuil de l'indice a l'echeance au-dessus duquel le gain final (coupons capitalises) est verse, en % du niveau initial. null si non precise
+- decrement_points_par_an : prelevement annuel en POINTS d'indice (ex. "50 points"), recopie le nombre tel qu'ecrit. null si le decrement est en pourcentage ou s'il n'y en a pas
+- decrement_pct_par_an : prelevement annuel en POURCENTAGE du niveau de l'indice, null s'il n'y en a pas ou s'il est en points
+- agregation : "unique" (un seul sous-jacent), "worst_of" (la performance retenue est celle de la PIRE valeur du panier), "best_of" (la meilleure valeur) ou "moyenne" (moyenne des valeurs)
+- type_sous_jacent : "indice_actions", "action", "panier_pondere" (plusieurs valeurs ponderees formant un seul indice), "worst_of", "best_of", "taux" (TEC, CMS, Euribor, swap...) ou "autre"
+- taux_reference : nom du taux de reference pour un produit de taux (ex. "CMS 10 ans", "TEC 10 ans"), null sinon
+- niveau_initial_taux_pct : niveau du taux de reference a l'emission s'il est imprime, null sinon. Ne le deduis jamais
+- sens_condition : "superieur" si la condition est « niveau superieur ou egal au seuil » (cas courant), "inferieur" si elle est « niveau inferieur ou egal au seuil » (nombreux produits de taux)
+- fixing_initial_nb : nombre de releves dont la MOYENNE donne le niveau initial (ex. 5 jours, 28 releves hebdomadaires), null si le niveau initial est un cours unique
+- fixing_initial_duree_ans : duree en annees sur laquelle ces releves sont etales, null si non precise
+- moyenne_obs_nb : nombre de releves dont on fait la moyenne pour obtenir le niveau OBSERVE a une date de constatation, null s'il n'y a pas de moyenne
+- moyenne_obs_fenetre_ans : duree en annees de la fenetre de moyenne qui precede la date, null sinon
+- moyenne_obs_derniere_seulement : true si la moyenne ne s'applique qu'a la derniere date (fixing final moyenne), false si elle s'applique a chaque date, null sinon
+- famille_produit : "autocall" (remboursement anticipe AUTOMATIQUE selon un niveau), "rappel_emetteur" (l'emetteur decide de rembourser, produit callable), "rappel_coupons_cible" (remboursement anticipe quand la somme des coupons atteint un objectif, type target), "reverse_convertible" (coupon fixe, pas de rappel, remboursement selon le niveau final), "capital_garanti" (pas de rappel) ou "autre"
+- barriere_continue : true si la barriere de perte en capital est surveillee en continu ou chaque jour, false si seulement a l'echeance, null sinon
 - coupons_garantis_nb : nombre de premieres periodes dont le coupon est verse sans aucune condition, null sinon
 - rappel_coupons_cible_pct : pour un produit target, somme de coupons (en %) qui declenche le rappel, null sinon
-- autres_mecanismes : liste de 5 phrases courtes maximum decrivant tout mecanisme particulier non couvert par les cles ci-dessus (levier, effet airbag, plafond du gain, effet cliquet, coupons mis en reserve...). Liste vide s'il n'y en a pas.
+- rendement_annuel_max_pct : taux de rendement annuel MAXIMUM imprime dans la brochure (TRA ou TRAAB, ex. 4.94), null s'il n'est pas imprime
+- briques : liste des identifiants du CATALOGUE ci-dessous qui decrivent les mecanismes de ce produit. N'utilise que des identifiants presents dans le catalogue, n'en invente jamais.
+- mecanismes_non_reconnus : liste de phrases courtes (5 maximum) decrivant tout mecanisme qui CHANGE LE MONTANT VERSE OU REMBOURSE et qui n'a aucun equivalent dans le catalogue (levier, cliquet, effet airbag particulier...). N'y mets ni les frais, ni la fiscalite, ni l'emetteur, ni les avertissements de risque generiques. Liste vide s'il n'y en a pas.
+- autres_mecanismes : liste de 5 phrases courtes maximum sur des particularites sans effet direct sur le calcul (facultatif), liste vide sinon
 """
+
+VERIFY_PROMPT = """Tu verifies une lecture automatique de brochure. On te donne le texte de la brochure puis la lecture JSON.
+Pour chaque valeur de la lecture qui CONTREDIT la brochure, ou pour chaque information importante presente dans la brochure mais lue comme null, ajoute un element a la liste.
+Reponds uniquement par un objet JSON : {"ecarts": [{"champ": "...", "lu": "...", "brochure": "...", "extrait": "phrase courte de la brochure"}]}
+Liste vide si la lecture est exacte. 8 ecarts maximum. Ne commente pas ce qui est correct."""
+
+
+def build_prompt() -> str:
+    return (BASE_PROMPT + "\nCATALOGUE DES BRIQUES (id | nom | definition) :\n"
+            + registre.catalogue_prompt() + "\n")
+
 
 SD_PERIOD_MAP = {"mensuelle": "Chaque mois", "trimestrielle": "Chaque trimestre",
                  "semestrielle": "Chaque semestre", "annuelle": "Chaque année"}
-NATURE_MAP = {"conditionnel": "conditional", "capitalise": "accrued", "garanti": "guaranteed"}
+NATURE_MAP = {"conditionnel": "conditional", "capitalise": "accrued", "garanti": "guaranteed",
+              "mis_en_reserve": "reserve"}
+SENS_MAP = {"superieur": "superieur", "inferieur": "inferieur"}
+AGG_MAP = {"unique": "unique", "worst_of": "worst_of", "best_of": "best_of", "moyenne": "moyenne"}
 PRESET_ALIASES = {"eurostoxx50": "Euro Stoxx 50", "cac40": "CAC 40", "dax": "DAX",
                   "sp500": "S&P 500", "nikkei225": "Nikkei 225"}
 
@@ -71,8 +124,22 @@ def _load_mistral():
     return Mistral
 
 
+def _json_from(resp) -> dict:
+    content = resp.choices[0].message.content
+    if isinstance(content, list):
+        content = "".join(
+            (c.get("text", "") if isinstance(c, dict) else (getattr(c, "text", "") or ""))
+            for c in content)
+    content = (content or "").strip()
+    if content.startswith("```"):
+        content = content.strip("`").strip()
+        if content.lower().startswith("json"):
+            content = content[4:]
+    return json.loads(content)
+
+
 def extract_brochure(pdf_bytes: bytes, filename: str) -> dict:
-    """PDF -> texte (OCR) -> JSON des caracteristiques du produit."""
+    """PDF -> texte (OCR) -> JSON des caracteristiques du produit (+ double lecture)."""
     try:
         api_key = st.secrets["MISTRAL_API_KEY"]
     except Exception:
@@ -100,22 +167,27 @@ def extract_brochure(pdf_bytes: bytes, filename: str) -> dict:
 
     resp = client.chat.complete(
         model=MODEL_CHAT,
-        messages=[{"role": "system", "content": SYSTEM_PROMPT},
+        messages=[{"role": "system", "content": build_prompt()},
                   {"role": "user", "content": "Brochure :\n\n" + text}],
         response_format={"type": "json_object"},
         temperature=0,
     )
-    content = resp.choices[0].message.content
-    if isinstance(content, list):
-        content = "".join(
-            (c.get("text", "") if isinstance(c, dict) else (getattr(c, "text", "") or ""))
-            for c in content)
-    content = (content or "").strip()
-    if content.startswith("```"):
-        content = content.strip("`").strip()
-        if content.lower().startswith("json"):
-            content = content[4:]
-    return json.loads(content)
+    raw = _json_from(resp)
+
+    if DOUBLE_LECTURE:
+        try:
+            vr = client.chat.complete(
+                model=MODEL_CHAT,
+                messages=[{"role": "system", "content": VERIFY_PROMPT},
+                          {"role": "user", "content": "Brochure :\n\n" + text
+                           + "\n\nLecture :\n" + json.dumps(raw, ensure_ascii=False)}],
+                response_format={"type": "json_object"},
+                temperature=0,
+            )
+            raw["_ecarts"] = _json_from(vr).get("ecarts") or []
+        except Exception as exc:                       # la double lecture est un plus, pas un prerequis
+            raw["_ecarts_err"] = f"{type(exc).__name__}"
+    return raw
 
 
 # ------------------------------------------------------------------
@@ -146,6 +218,54 @@ def _text_list(x, n=5, size=160):
     return out[:n]
 
 
+def _num_list(x, lo, hi, n=60):
+    if not isinstance(x, list):
+        return None
+    out = []
+    for v in x:
+        f = _num(v, lo, hi)
+        if f is not None:
+            out.append(f)
+    return sorted(set(out))[:n] or None
+
+
+def _pairs(x, n=60):
+    """[{"annee":2,"pct":105}, ...] -> [(2.0, 105.0), ...] trie par annee."""
+    if not isinstance(x, list):
+        return None
+    out = []
+    for e in x:
+        if isinstance(e, dict):
+            a, p = _num(e.get("annee"), 0, 60), _num(e.get("pct"), 0, 400)
+        elif isinstance(e, (list, tuple)) and len(e) == 2:
+            a, p = _num(e[0], 0, 60), _num(e[1], 0, 400)
+        else:
+            continue
+        if a is not None and p is not None:
+            out.append((a, p))
+    return sorted(out)[:n] or None
+
+
+def _brick_ids(x):
+    """Identifiants lus par Mistral : on garde la forme, le registre tranchera (inconnu = refuse)."""
+    if not isinstance(x, list):
+        return []
+    out = []
+    for b in x:
+        s = str(b or "").strip().upper()
+        if re.fullmatch(r"[A-Z]{3}-\d{2}", s) and s not in out:
+            out.append(s)
+    return out[:60]
+
+
+def _custom_preset_key() -> str:
+    """Cle de la presélection « personnalisée » (ticker vide), orthographiée comme dans PRESET_TICKERS."""
+    for k, v in PRESET_TICKERS.items():
+        if not v:
+            return k
+    return next(iter(PRESET_TICKERS))
+
+
 def _match_preset(name):
     key = re.sub(r"[^a-z0-9]", "", str(name or "").lower())
     for alias, preset in PRESET_ALIASES.items():
@@ -156,7 +276,7 @@ def _match_preset(name):
 
 def clean(raw: dict) -> dict:
     """Ne garde que des valeurs plausibles ; le reste devient None."""
-    nature = NATURE_MAP.get(str(raw.get("type_coupon") or "").strip().lower())
+    nature = NATURE_MAP.get(str(raw.get("type_coupon") or "").strip().lower().replace(" ", "_"))
     conditional = (nature == "conditional")
 
     protection = _bool(raw.get("protection_capital"))
@@ -171,14 +291,26 @@ def clean(raw: dict) -> dict:
     if step_down is False:
         sd_pts = None
 
-    return {
+    und = _enum(raw.get("type_sous_jacent"), UNDERLYINGS)
+    agg = _enum(raw.get("agregation"), list(AGG_MAP))
+    if agg in ("worst_of", "best_of") and und in (None, "indice_actions", "action", "panier_pondere"):
+        und = agg                                      # worst-of lu dans l'agregation, pas dans le type
+    sens = _enum(raw.get("sens_condition"), list(SENS_MAP))
+    taux = und == "taux"
+
+    pas_cpn = _num(raw.get("barriere_coupon_pas_pts"), -100, 100)
+    per_cpn = _enum(raw.get("barriere_coupon_pas_periodicite"), list(SD_PERIOD_MAP))
+
+    d = {
         "sous_jacent": raw.get("sous_jacent") or None,
         "maturite_ans": _num(raw.get("maturite_ans"), 0.25, 40),
         "constatations_par_an": _num(raw.get("constatations_par_an"), 1, 365),
+        "dates_constatation_ans": _num_list(raw.get("dates_constatation_ans"), 0.01, 40),
         "coupon_annuel_pct": _num(raw.get("coupon_annuel_pct"), 0, 100),
         "type_coupon": nature,
-        # Barriere de coupon et memoire n'ont de sens que pour un coupon conditionnel
-        "barriere_coupon_pct": _num(raw.get("barriere_coupon_pct"), 0, 200) if conditional else None,
+        # Seuil de coupon et memoire n'ont de sens que pour un coupon conditionnel ; le seuil existe
+        # aussi pour les coupons mis en reserve (conditionnels apres les periodes garanties).
+        "barriere_coupon_pct": _num(raw.get("barriere_coupon_pct"), 0, 200) if nature in ("conditional", "reserve") else None,
         "effet_memoire": _bool(raw.get("effet_memoire")) if conditional else None,
         "barriere_rappel_pct": _num(raw.get("barriere_rappel_pct"), 0, 200),
         "premiere_constatation_rappel_ans": _num(raw.get("premiere_constatation_rappel_ans"), 0.0, 40),
@@ -186,82 +318,204 @@ def clean(raw: dict) -> dict:
         "step_down_pts": sd_pts,
         "step_down_periodicite": (_enum(raw.get("step_down_periodicite"), list(SD_PERIOD_MAP))
                                   if step_down is not False else None),
+        "barriere_rappel_par_date": _pairs(raw.get("barriere_rappel_par_date")),
+        "barriere_coupon_pas_pts": pas_cpn if pas_cpn else None,
+        "barriere_coupon_pas_periodicite": per_cpn if pas_cpn else None,
         "protection_capital": protection,
         "barriere_capital_pct": barrier_cap,
+        "plancher_remboursement_pct": _num(raw.get("plancher_remboursement_pct"), 0, 100),
+        "participation_pct": _num(raw.get("participation_pct"), 0, 1000) or None,
+        "plafond_participation_pct": _num(raw.get("plafond_participation_pct"), 0, 1000) or None,
         "barriere_gain_echeance_pct": _num(raw.get("barriere_gain_echeance_pct"), 0, 200),
         "decrement_points_par_an": _num(raw.get("decrement_points_par_an"), 0, 100000),
         "decrement_pct_par_an": _num(raw.get("decrement_pct_par_an"), 0, 20),
+        "agregation": agg,
         "famille_produit": _enum(raw.get("famille_produit"), FAMILIES),
-        "type_sous_jacent": _enum(raw.get("type_sous_jacent"), UNDERLYINGS),
+        "type_sous_jacent": und,
+        "taux_reference": (str(raw.get("taux_reference")).strip()[:60] if raw.get("taux_reference") else None),
+        "niveau_initial_taux_pct": _num(raw.get("niveau_initial_taux_pct"), -5, 30) if taux else None,
+        "sens_condition": sens,
+        "fixing_initial_nb": _num(raw.get("fixing_initial_nb"), 1, 500),
+        "fixing_initial_duree_ans": _num(raw.get("fixing_initial_duree_ans"), 0.001, 3),
+        "moyenne_obs_nb": _num(raw.get("moyenne_obs_nb"), 1, 500),
+        "moyenne_obs_fenetre_ans": _num(raw.get("moyenne_obs_fenetre_ans"), 0.001, 5),
+        "moyenne_obs_derniere_seulement": _bool(raw.get("moyenne_obs_derniere_seulement")),
         "barriere_continue": _bool(raw.get("barriere_continue")),
         "coupons_garantis_nb": _num(raw.get("coupons_garantis_nb"), 0, 200),
         "rappel_coupons_cible_pct": _num(raw.get("rappel_coupons_cible_pct"), 0, 1000),
+        "rendement_annuel_max_pct": _num(raw.get("rendement_annuel_max_pct"), -20, 100),
+        "briques": _brick_ids(raw.get("briques")),
+        "mecanismes_non_reconnus": _text_list(raw.get("mecanismes_non_reconnus")),
         "autres_mecanismes": _text_list(raw.get("autres_mecanismes")),
+        "ecarts": [e for e in (raw.get("_ecarts") or []) if isinstance(e, dict)][:8],
     }
+    # Une moyenne d'un seul releve n'est pas une moyenne
+    if (d["moyenne_obs_nb"] or 0) <= 1:
+        d["moyenne_obs_nb"] = None
+    if (d["fixing_initial_nb"] or 0) <= 1:
+        d["fixing_initial_nb"] = None
+    return d
 
 
+# ------------------------------------------------------------------
+# Journal des mecanismes inconnus
+# ------------------------------------------------------------------
+def log_unknown(d: dict, filename: str):
+    """Inscrit les mecanismes sans brique : c'est la liste de ce qu'il reste a coder."""
+    items = list(d.get("mecanismes_non_reconnus") or [])
+    ids = registre.evaluate(set(d.get("briques") or []))["inconnues"]
+    items += [f"brique inconnue {b}" for b in ids]
+    if not items:
+        return
+    j = st.session_state.setdefault("journal_inconnus", [])
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+    new = [{"date": stamp, "brochure": filename, "sous_jacent": d.get("sous_jacent") or "",
+            "mecanisme": m} for m in items]
+    j.extend(new)
+    try:
+        exists = os.path.exists(JOURNAL_FILE)
+        with open(JOURNAL_FILE, "a", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=list(new[0].keys()))
+            if not exists:
+                w.writeheader()
+            w.writerows(new)
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------
+# Application au formulaire
+# ------------------------------------------------------------------
 def apply_to_state(prefix: str, d: dict):
     """
     Ecrit les valeurs lues dans les cles des widgets (avant leur creation).
-    Une information absente remet le champ a un etat neutre, pour que le
-    formulaire reste coherent avec la brochure.
+    Une information absente remet le champ a un etat neutre, pour que le formulaire reste coherent
+    avec la brochure.
     """
     ss = st.session_state
+    fam = d.get("famille_produit") or "autocall"
+    und = d.get("type_sous_jacent") or "indice_actions"
+    if fam == "rappel_emetteur":
+        und = "taux"                 # le rappel de l'emetteur est pilote par un taux de marche (regle simplifiee)
+    is_rate = und == "taux"
+    ss[f"{prefix}_fam"] = fam
+    ss[f"{prefix}_utype"] = und
+    ss[f"{prefix}_mode"] = mode_for(und, fam)
+    ss[f"{prefix}_agg"] = {"worst_of": "Worst-of", "best_of": "Best-of"}.get(und) or \
+        {"worst_of": "Worst-of", "best_of": "Best-of"}.get(d.get("agregation")) or "Pondérée"
 
     # Sous-jacent : preselection si reconnu, sinon a saisir a la main
-    ss[f"{prefix}_mode"] = "Indice unique"
-    preset = _match_preset(d["sous_jacent"])
-    if preset:
-        ss[f"{prefix}_preset"] = preset
-        ss[f"{prefix}_ticker"] = PRESET_TICKERS[preset]
-        _refresh_single(prefix)
-    else:
-        ss[f"{prefix}_preset"] = "Personnalisé"
-        ss[f"{prefix}_ticker"] = ""
-    # Le decrement est remis a zero quand la brochure n'en indique pas (sinon la valeur
-    # d'une brochure precedente restait en place et faussait toute la simulation).
-    # Un decrement en points prime ; sinon un decrement en % (fraction : 3,16 % -> 0,0316).
+    if not is_rate:
+        preset = _match_preset(d["sous_jacent"])
+        if preset:
+            ss[f"{prefix}_preset"] = preset
+            ss[f"{prefix}_ticker"] = PRESET_TICKERS[preset]
+            if ss[f"{prefix}_mode"] == "Indice unique":
+                _refresh_single(prefix)
+        else:
+            ss[f"{prefix}_preset"] = _custom_preset_key()
+            ss[f"{prefix}_ticker"] = ""
+    # Decrement remis a zero quand la brochure n'en indique pas. Points : prime ; sinon % (fraction).
     pts = float(d["decrement_points_par_an"] or 0.0)
     ss[f"{prefix}_decpts"] = pts
     ss[f"{prefix}_decrate"] = 0.0 if pts > 0 else float(d.get("decrement_pct_par_an") or 0.0) / 100.0
 
-    # Famille et type de sous-jacent lus (modifiables par le CGP dans le bloc de correction)
-    ss[f"{prefix}_fam"] = d.get("famille_produit") or "autocall"
-    ss[f"{prefix}_utype"] = d.get("type_sous_jacent") or "indice_actions"
+    # Moyennes de niveaux : absentes de la brochure = pas de moyenne
+    ni = d.get("fixing_initial_nb") or 0
+    ss[f"{prefix}_avg_init_on"] = bool(ni > 1)
+    if ni > 1:
+        ss[f"{prefix}_avg_init_n"] = int(ni)
+        ss[f"{prefix}_avg_init_dur"] = float(d.get("fixing_initial_duree_ans") or round(ni / 252.0, 4))
+    no = d.get("moyenne_obs_nb") or 0
+    ss[f"{prefix}_avg_obs_on"] = bool(no > 1 and d.get("moyenne_obs_fenetre_ans"))
+    if ss[f"{prefix}_avg_obs_on"]:
+        ss[f"{prefix}_avg_obs_n"] = int(no)
+        ss[f"{prefix}_avg_obs_win"] = float(d["moyenne_obs_fenetre_ans"])
+        ss[f"{prefix}_avg_obs_final"] = bool(d.get("moyenne_obs_derniere_seulement"))
 
     if d["maturite_ans"] is not None:
         ss[f"{prefix}_mat"] = float(d["maturite_ans"])
-    if d["constatations_par_an"]:
+    if d.get("dates_constatation_ans"):
+        ss[f"{prefix}_freq"] = "custom"
+        ss[f"{prefix}_dates_txt"] = " ; ".join(f"{x:g}" for x in d["dates_constatation_ans"])
+    elif d["constatations_par_an"]:
         target = 1.0 / d["constatations_par_an"]
         ss[f"{prefix}_freq"] = min(FREQ_STEP, key=lambda k: abs(FREQ_STEP[k] - target))
     if d["coupon_annuel_pct"] is not None:
         ss[f"{prefix}_cr_pct"] = float(d["coupon_annuel_pct"])
     if d["type_coupon"]:
         ss[f"{prefix}_cnat"] = d["type_coupon"]
+    ss[f"{prefix}_gnb"] = int(d.get("coupons_garantis_nb") or 0)
 
-    # Coupon conditionnel : barriere et memoire ; sinon remis a neutre (champs grises)
-    if d["barriere_coupon_pct"] is not None:
-        ss[f"{prefix}_cbar_pct"] = float(d["barriere_coupon_pct"])
+    # Sens de la condition
+    below = (d.get("sens_condition") == "inferieur") or fam == "rappel_emetteur"
+    ss[f"{prefix}_dir"] = "below" if below else "above"
+
+    # Seuils : niveaux de taux (absolus) ou % du niveau initial
+    if is_rate:
+        if d.get("niveau_initial_taux_pct") is not None:
+            ss[f"{prefix}_ratelvl"] = float(d["niveau_initial_taux_pct"])
+        if d["barriere_coupon_pct"] is not None:
+            ss[f"{prefix}_cbar_rate"] = float(d["barriere_coupon_pct"])
+        if fam == "rappel_emetteur" and d["coupon_annuel_pct"] is not None:
+            ss[f"{prefix}_abar_rate"] = float(d["coupon_annuel_pct"])   # regle par defaut : taux de marche <= coupon
+        elif d["barriere_rappel_pct"] is not None:
+            ss[f"{prefix}_abar_rate"] = float(d["barriere_rappel_pct"])
+    else:
+        if d["barriere_coupon_pct"] is not None:
+            ss[f"{prefix}_cbar_pct"] = float(d["barriere_coupon_pct"])
+        if d["barriere_rappel_pct"] is not None:
+            ss[f"{prefix}_abar_pct"] = float(d["barriere_rappel_pct"])
     ss[f"{prefix}_cmem"] = bool(d["effet_memoire"]) if d["effet_memoire"] is not None else False
-
-    if d["barriere_rappel_pct"] is not None:
-        ss[f"{prefix}_abar_pct"] = float(d["barriere_rappel_pct"])
     if d["premiere_constatation_rappel_ans"] is not None:
         ss[f"{prefix}_fc"] = float(d["premiere_constatation_rappel_ans"])
+    elif d.get("dates_constatation_ans"):
+        ss[f"{prefix}_fc"] = float(min(d["dates_constatation_ans"]))
+
+    # Pas de rappel / rappel sur cible
+    ss[f"{prefix}_norec"] = fam in NO_RECALL_FAMILIES
+    cible = d.get("rappel_coupons_cible_pct")
+    ss[f"{prefix}_tgt_on"] = bool(cible is not None or fam == "rappel_coupons_cible")
+    if cible is not None:
+        ss[f"{prefix}_tgt_pct"] = float(cible)
 
     # Step-down : absent de la brochure = pas de step-down
     usd = bool(d["step_down"]) if d["step_down"] is not None else False
     ss[f"{prefix}_usd"] = usd
     if usd and d["step_down_pts"] is not None:
         ss[f"{prefix}_sd_pct"] = float(d["step_down_pts"])
-    # Periodicite lue ; sinon "Chaque année" par defaut, modifiable dans le menu deroulant
     ss[f"{prefix}_sdper"] = SD_PERIOD_MAP.get(d.get("step_down_periodicite"), "Chaque année")
+
+    # Barrieres de rappel date par date
+    sched = d.get("barriere_rappel_par_date")
+    ss[f"{prefix}_sched_on"] = bool(sched)
+    if sched:
+        ss[f"{prefix}_sched_df"] = pd.DataFrame({"À partir de l'année": [a for a, _ in sched],
+                                                 "Barrière de rappel (%)": [p for _, p in sched]})
+    # Barriere de coupon evolutive
+    pas = d.get("barriere_coupon_pas_pts")
+    ss[f"{prefix}_cbev"] = bool(pas)
+    if pas:
+        ss[f"{prefix}_cbstep"] = float(pas)
+        ss[f"{prefix}_cbper"] = SD_PERIOD_MAP.get(d.get("barriere_coupon_pas_periodicite"), "Chaque année")
 
     # Protection du capital : seulement si la brochure le precise
     if d["protection_capital"] is not None:
         ss[f"{prefix}_kon"] = d["protection_capital"]
     if d["barriere_capital_pct"] is not None:
         ss[f"{prefix}_kbar_pct"] = float(d["barriere_capital_pct"])
+    pl = d.get("plancher_remboursement_pct")
+    ss[f"{prefix}_floor_on"] = pl is not None
+    if pl is not None:
+        ss[f"{prefix}_floor_pct"] = float(pl)
+    pp = d.get("participation_pct")
+    ss[f"{prefix}_part_on"] = bool(pp)
+    if pp:
+        ss[f"{prefix}_part_pct"] = float(pp)
+    pc = d.get("plafond_participation_pct")
+    ss[f"{prefix}_pcap_on"] = bool(pp and pc)
+    if pp and pc:
+        ss[f"{prefix}_pcap_pct"] = float(pc)
 
     # Barriere de gain a l'echeance (Athena) : cochee seulement si elle differe de la barriere de capital
     gb = d.get("barriere_gain_echeance_pct")
@@ -271,31 +525,51 @@ def apply_to_state(prefix: str, d: dict):
     if gb is not None:
         ss[f"{prefix}_gbar_pct"] = float(gb)
 
+    # Corrections du CGP : remises a zero a chaque nouvelle lecture
+    ss[f"{prefix}_briques"] = list(d.get("briques") or [])
+    ss[f"{prefix}_neutre"] = False
+
 
 def _summary_rows(d: dict):
     labels = [
         ("sous_jacent", "Sous-jacent", "{}"),
+        ("type_sous_jacent", "Type de sous-jacent", "{}"),
+        ("agregation", "Agrégation du panier", "{}"),
+        ("taux_reference", "Taux de référence", "{}"),
+        ("niveau_initial_taux_pct", "Niveau initial du taux", "{:g} %"),
         ("maturite_ans", "Maturité", "{:g} ans"),
         ("constatations_par_an", "Constatations par an", "{:g}"),
+        ("dates_constatation_ans", "Dates de constatation (années)", "{}"),
         ("coupon_annuel_pct", "Coupon annuel", "{:g} %"),
         ("type_coupon", "Nature du coupon", "{}"),
-        ("barriere_coupon_pct", "Barrière de coupon", "{:g} %"),
+        ("coupons_garantis_nb", "Premiers coupons garantis", "{:g}"),
+        ("barriere_coupon_pct", "Seuil de coupon", "{:g}"),
+        ("barriere_coupon_pas_pts", "Évolution du seuil de coupon par palier", "{:g} points"),
         ("effet_memoire", "Effet mémoire", "{}"),
-        ("barriere_rappel_pct", "Barrière de rappel", "{:g} %"),
+        ("sens_condition", "Sens de la condition", "{}"),
+        ("barriere_rappel_pct", "Seuil de rappel", "{:g}"),
+        ("barriere_rappel_par_date", "Seuils de rappel par date", "{}"),
         ("premiere_constatation_rappel_ans", "1re constatation de rappel", "{:g} an"),
         ("step_down", "Step-down", "{}"),
         ("step_down_pts", "Step-down", "{:g} points par palier"),
         ("step_down_periodicite", "Périodicité du step-down", "{}"),
+        ("rappel_coupons_cible_pct", "Cible de coupons cumulés", "{:g} %"),
         ("protection_capital", "Protection du capital", "{}"),
         ("barriere_capital_pct", "Barrière de capital", "{:g} %"),
+        ("plancher_remboursement_pct", "Remboursement minimal à l'échéance", "{:g} %"),
+        ("participation_pct", "Participation à la hausse", "{:g} %"),
+        ("plafond_participation_pct", "Plafond de la participation", "{:g} %"),
         ("barriere_gain_echeance_pct", "Barrière du gain à l'échéance", "{:g} %"),
         ("decrement_points_par_an", "Décrément", "{:g} points/an"),
         ("decrement_pct_par_an", "Décrément", "{:g} %/an"),
+        ("fixing_initial_nb", "Relevés du niveau initial (moyenne)", "{:g}"),
+        ("moyenne_obs_nb", "Relevés par niveau observé (moyenne)", "{:g}"),
+        ("moyenne_obs_fenetre_ans", "Fenêtre de la moyenne observée", "{:g} an"),
         ("famille_produit", "Famille de produit", "{}"),
-        ("type_sous_jacent", "Type de sous-jacent", "{}"),
         ("barriere_continue", "Barrière de capital surveillée en continu", "{}"),
-        ("coupons_garantis_nb", "Premiers coupons garantis", "{:g}"),
-        ("rappel_coupons_cible_pct", "Cible de coupons cumulés", "{:g} %"),
+        ("rendement_annuel_max_pct", "Rendement annuel maximal imprimé", "{:g} %"),
+        ("briques", "Briques du registre reconnues", "{}"),
+        ("mecanismes_non_reconnus", "Mécanismes sans brique", "{}"),
         ("autres_mecanismes", "Autres mécanismes relevés", "{}"),
     ]
     rows = []
@@ -305,8 +579,14 @@ def _summary_rows(d: dict):
             v = FAMILY_LABEL.get(v, v)
         elif key == "type_sous_jacent" and v:
             v = UNDERLYING_LABEL.get(v, v)
-        if key == "autres_mecanismes":
+        if key in ("autres_mecanismes", "mecanismes_non_reconnus"):
             rows.append((label, " ; ".join(v) if v else "aucun"))
+        elif key == "briques":
+            rows.append((label, ", ".join(v) if v else "aucune lue"))
+        elif key == "dates_constatation_ans":
+            rows.append((label, ", ".join(f"{x:g}" for x in v) if v else "non trouvé"))
+        elif key == "barriere_rappel_par_date":
+            rows.append((label, " ; ".join(f"an {a:g} : {p:g} %" for a, p in v) if v else "non trouvé"))
         elif v is None:
             rows.append((label, "non trouvé"))
         elif isinstance(v, bool):
@@ -327,13 +607,28 @@ def _max_obs_per_year() -> float:
         return 12.0
 
 
+def _sync_form(prefix: str):
+    """Callback des listes de correction : aligne le formulaire sur la famille et le type choisis."""
+    ss = st.session_state
+    fam = ss.get(f"{prefix}_fam") or "autocall"
+    und = ss.get(f"{prefix}_utype") or "indice_actions"
+    if fam == "rappel_emetteur":
+        ss[f"{prefix}_utype"] = und = "taux"
+    ss[f"{prefix}_mode"] = mode_for(und, fam)
+    ss[f"{prefix}_agg"] = {"worst_of": "Worst-of", "best_of": "Best-of"}.get(und, "Pondérée")
+    ss[f"{prefix}_norec"] = fam in NO_RECALL_FAMILIES
+    if fam == "rappel_coupons_cible":
+        ss[f"{prefix}_tgt_on"] = True
+
+
 def _render_assessment(a: dict, data: dict):
     if a["level"] == "bloque":
         st.error(f"Produit non modélisé : {a['title']}")
         for m in a["blocking"]:
             st.markdown(f"- {m}")
         st.caption("Aucun calcul n'est lancé : l'outil préfère ne rien afficher plutôt qu'un chiffre faux. "
-                   "Si la lecture automatique s'est trompée, corrige-la dans le bloc ci-dessous.")
+                   "Si la lecture automatique s'est trompée, corrige-la dans le bloc ci-dessous. "
+                   "Le mécanisme manquant est inscrit au journal.")
     elif a["level"] == "approx":
         st.warning(f"Produit reconnu : {a['title']}. Résultat approximatif sur certains points :")
         for m in a["approx"]:
@@ -344,6 +639,28 @@ def _render_assessment(a: dict, data: dict):
         st.caption(n)
     if data.get("famille_produit") is None:
         st.caption("Famille de produit non précisée dans la brochure : autocall retenu par défaut.")
+
+
+def _render_checks(checked: dict, data: dict):
+    """Reformulation en francais, controle du rendement imprime, ecarts de la double lecture."""
+    with st.expander("Ce que l'outil a compris (à comparer à la brochure)", expanded=False):
+        for ligne in resume_produit(checked):
+            st.markdown(f"- {ligne}")
+        st.caption("Phrases produites par le code à partir des seules valeurs lues. Si une phrase "
+                   "ne correspond pas à la brochure, corrige le champ dans le formulaire.")
+    niveau, msg = check_printed_return(checked)
+    if niveau == "alerte":
+        st.warning(msg)
+    elif niveau == "ok":
+        st.caption(msg)
+    ecarts = data.get("ecarts") or []
+    if ecarts:
+        st.warning("Double lecture : écarts signalés entre la lecture et le texte de la brochure, à vérifier.")
+        st.dataframe(pd.DataFrame([{"Champ": e.get("champ", ""), "Lu": e.get("lu", ""),
+                                    "Brochure": e.get("brochure", ""), "Extrait": e.get("extrait", "")}
+                                   for e in ecarts]), hide_index=True, use_container_width=True)
+    elif DOUBLE_LECTURE and data.get("_checked_ok"):
+        st.caption("Double lecture : aucun écart signalé.")
 
 
 def brochure_uploader(prefix: str):
@@ -369,8 +686,11 @@ def brochure_uploader(prefix: str):
         st.session_state.pop(f"{prefix}_assess", None)
         with st.spinner("Lecture de la brochure..."):
             try:
-                data = clean(extract_brochure(f.getvalue(), f.name))
+                raw = extract_brochure(f.getvalue(), f.name)
+                data = clean(raw)
+                data["_checked_ok"] = bool(DOUBLE_LECTURE and "_ecarts" in raw)
                 apply_to_state(prefix, data)
+                log_unknown(data, f.name)
                 st.session_state[f"{prefix}_pdf_data"] = data
             except Exception as exc:
                 st.session_state.pop(f"{prefix}_pdf_data", None)
@@ -384,27 +704,51 @@ def brochure_uploader(prefix: str):
         ss = st.session_state
         ss.setdefault(f"{prefix}_fam", data.get("famille_produit") or "autocall")
         ss.setdefault(f"{prefix}_utype", data.get("type_sous_jacent") or "indice_actions")
+        ss.setdefault(f"{prefix}_briques", list(data.get("briques") or []))
+        ss.setdefault(f"{prefix}_neutre", False)
 
         banner = st.container()          # reserve en haut, rempli apres les corrections
         with st.expander("Corriger la lecture du produit"):
             st.selectbox("Famille de produit", FAMILIES, format_func=lambda k: FAMILY_LABEL[k],
-                         key=f"{prefix}_fam")
+                         key=f"{prefix}_fam", on_change=_sync_form, args=(prefix,))
             st.selectbox("Type de sous-jacent", UNDERLYINGS, format_func=lambda k: UNDERLYING_LABEL[k],
-                         key=f"{prefix}_utype")
+                         key=f"{prefix}_utype", on_change=_sync_form, args=(prefix,))
+            known = registre.bricks()
+            opts = sorted(set(known) | set(ss[f"{prefix}_briques"]))
+            st.multiselect("Briques retenues par la lecture", opts,
+                           format_func=lambda b: registre.label(b), key=f"{prefix}_briques",
+                           help="Briques du registre reconnues dans la brochure. Retire celle qui ne "
+                                "correspond pas au produit ; un identifiant absent du registre bloque le calcul.")
+            if data.get("mecanismes_non_reconnus"):
+                st.checkbox("Je confirme que les mécanismes sans brique ne changent pas le remboursement",
+                            key=f"{prefix}_neutre",
+                            help="À cocher seulement après avoir vérifié la brochure : sinon le calcul reste bloqué.")
             st.caption("À modifier si la lecture automatique s'est trompée : le verdict ci-dessus "
                        "est recalculé avec ton choix.")
 
         checked = dict(data)
         checked["famille_produit"] = ss[f"{prefix}_fam"]
         checked["type_sous_jacent"] = ss[f"{prefix}_utype"]
+        checked["briques"] = list(ss[f"{prefix}_briques"])
+        checked["mecanismes_confirmes_neutres"] = bool(ss.get(f"{prefix}_neutre"))
         a = assess(checked, max_obs=_max_obs_per_year())
         ss[f"{prefix}_assess"] = a
 
         with banner:
             _render_assessment(a, data)
-            if a["level"] != "bloque" and data.get("sous_jacent") and not _match_preset(data["sous_jacent"]):
+            if (a["level"] != "bloque" and checked["type_sous_jacent"] in ("indice_actions", "action")
+                    and data.get("sous_jacent") and not _match_preset(data["sous_jacent"])):
                 st.warning(f"Sous-jacent « {data['sous_jacent']} » non reconnu : choisis-le ou saisis "
                            f"son ticker et sa volatilité dans le formulaire ci-dessous.")
+            _render_checks(checked, data)
         with st.expander("Valeurs lues dans la brochure"):
             st.dataframe(pd.DataFrame(_summary_rows(data), columns=["Champ", "Valeur lue"]),
                          hide_index=True, use_container_width=True)
+
+    j = st.session_state.get("journal_inconnus")
+    if j:
+        with st.expander(f"Journal des mécanismes inconnus ({len(j)})"):
+            df = pd.DataFrame(j)
+            st.dataframe(df, hide_index=True, use_container_width=True)
+            st.download_button("Télécharger le journal (CSV)", df.to_csv(index=False).encode("utf-8"),
+                               "journal_mecanismes.csv", "text/csv", key=f"{prefix}_dl_journal")
