@@ -44,13 +44,13 @@ def _layout(fig, title, height=380, legend=False, hovermode="x unified", spikes=
 # ------------------------------------------------------------------
 def recall_chart(times, cum_pct):
     fig = go.Figure(go.Scatter(
-        x=list(times), y=list(cum_pct), mode="lines+markers",
+        x=list(times), y=list(cum_pct), mode="lines+markers" if len(times) <= 120 else "lines",
         line=dict(color=ACCENT, width=2.5),
         marker=dict(size=7, color=BLACK, line=dict(color=ACCENT, width=2)),
         fill="tozeroy", fillcolor=_rgba(ACCENT, 0.10),
-        hovertemplate="Rappel cumule : %{y:.1f} %<extra></extra>",
+        hovertemplate="Rappel cumulé : %{y:.1f} %<extra></extra>",
     ))
-    _layout(fig, "Probabilite de rappel cumulee")
+    _layout(fig, "Probabilité de rappel cumulée")
     fig.update_xaxes(title_text="Annees")
     fig.update_yaxes(range=[0, 100], ticksuffix=" %")
     return fig
@@ -68,7 +68,7 @@ def recall_compare_chart(tA, cumA, nameA, tB, cumB, nameB):
         line=dict(color=WHITE, width=2.5),
         marker=dict(size=7, color=BLACK, line=dict(color=WHITE, width=2)),
         hovertemplate=nameB + " : %{y:.1f} %<extra></extra>"))
-    _layout(fig, "Probabilite de rappel cumulee", legend=True)
+    _layout(fig, "Probabilité de rappel cumulée", legend=True)
     fig.update_xaxes(title_text="Annees")
     fig.update_yaxes(range=[0, 100], ticksuffix=" %")
     return fig
@@ -103,6 +103,15 @@ def outcomes_chart(rows):
 # ------------------------------------------------------------------
 def scenarios_chart(times, paths, spot, barrier_path, recall_barrier, capital_barrier):
     times = np.asarray(times, dtype=float)
+    # Constatation quotidienne : on allege (au plus ~300 dates tracees, 4 000 trajectoires pour
+    # les centiles) ; sans effet pour une constatation mensuelle ou moins frequente.
+    if len(times) > 400:
+        keep = np.unique(np.append(np.arange(len(times) // 300 - 1, len(times), len(times) // 300),
+                                   len(times) - 1))
+        times = times[keep]
+        paths = np.asarray(paths)[:4000][:, keep]
+        if barrier_path is not None:
+            barrier_path = np.asarray(barrier_path, dtype=float)[keep]
     t_axis = np.concatenate([[0.0], times])
     paths = np.asarray(paths, dtype=float)
     lv = np.concatenate([np.ones((len(paths), 1)), paths / spot], axis=1) * 100.0
@@ -111,12 +120,12 @@ def scenarios_chart(times, paths, spot, barrier_path, recall_barrier, capital_ba
     fig = go.Figure()
     edge = dict(color=_rgba(SLATE, 0.7), width=1, dash="dot")
     fig.add_trace(go.Scatter(
-        x=t_axis, y=p95, mode="lines", line=edge, name="Scenario favorable (95e centile)",
+        x=t_axis, y=p95, mode="lines", line=edge, name="Scénario favorable (95e centile)",
         hovertemplate="Favorable : %{y:.0f} %<extra></extra>"))
     fig.add_trace(go.Scatter(
-        x=t_axis, y=p5, mode="lines", line=edge, name="Scenario defavorable (5e centile)",
+        x=t_axis, y=p5, mode="lines", line=edge, name="Scénario défavorable (5e centile)",
         fill="tonexty", fillcolor=_rgba(ACCENT, 0.08),
-        hovertemplate="Defavorable : %{y:.0f} %<extra></extra>"))
+        hovertemplate="Défavorable : %{y:.0f} %<extra></extra>"))
     fig.add_trace(go.Scatter(
         x=t_axis, y=p75, mode="lines", line=dict(width=0),
         showlegend=False, hoverinfo="skip"))
@@ -126,7 +135,7 @@ def scenarios_chart(times, paths, spot, barrier_path, recall_barrier, capital_ba
         showlegend=False, hoverinfo="skip"))
     fig.add_trace(go.Scatter(
         x=t_axis, y=p50, mode="lines", line=dict(color=ACCENT, width=2.5),
-        name="Scenario median", hovertemplate="Median : %{y:.0f} %<extra></extra>"))
+        name="Scénario médian", hovertemplate="Médian : %{y:.0f} %<extra></extra>"))
 
     drawn = False
     if barrier_path is not None:
@@ -136,24 +145,24 @@ def scenarios_chart(times, paths, spot, barrier_path, recall_barrier, capital_ba
             fig.add_trace(go.Scatter(
                 x=times[ok], y=bp[ok] * 100.0, mode="lines",
                 line=dict(color=GREEN, width=1.8, dash="dash", shape="hv"),
-                name="Barriere de rappel",
-                hovertemplate="Barriere de rappel : %{y:.0f} %<extra></extra>"))
+                name="Barrière de rappel",
+                hovertemplate="Barrière de rappel : %{y:.0f} %<extra></extra>"))
             drawn = True
     if not drawn:
         fig.add_trace(go.Scatter(
             x=[0.0, float(times[-1])], y=[recall_barrier * 100.0] * 2, mode="lines",
-            line=dict(color=GREEN, width=1.8, dash="dash"), name="Barriere de rappel",
-            hovertemplate="Barriere de rappel : %{y:.0f} %<extra></extra>"))
+            line=dict(color=GREEN, width=1.8, dash="dash"), name="Barrière de rappel",
+            hovertemplate="Barrière de rappel : %{y:.0f} %<extra></extra>"))
     fig.add_trace(go.Scatter(
         x=[0.0, float(times[-1])], y=[capital_barrier * 100.0] * 2, mode="lines",
-        line=dict(color=RED, width=1.8, dash="dash"), name="Barriere de capital",
-        hovertemplate="Barriere de capital : %{y:.0f} %<extra></extra>"))
+        line=dict(color=RED, width=1.8, dash="dash"), name="Barrière de capital",
+        hovertemplate="Barrière de capital : %{y:.0f} %<extra></extra>"))
     fig.add_trace(go.Scatter(
         x=[0.0, float(times[-1])], y=[100.0, 100.0], mode="lines",
         line=dict(color=_rgba(WHITE, 0.5), width=1, dash="dot"), name="Niveau initial",
         hoverinfo="skip"))
 
-    _layout(fig, "Evolution possible du sous-jacent", height=460, legend=True)
+    _layout(fig, "Évolution possible du sous-jacent", height=460, legend=True)
     fig.update_xaxes(title_text="Annees")
     fig.update_yaxes(title_text="% du niveau initial", ticksuffix=" %")
     return fig
@@ -172,7 +181,7 @@ def performance_chart(dates, lvl_a, lvl_b, name_a, name_b):
         x=list(dates), y=list(lvl_b), mode="lines", name=name_b,
         line=dict(color=WHITE, width=1.8),
         hovertemplate=name_b + " : %{y:.1f}<extra></extra>"))
-    _layout(fig, "Performances comparees (base 100)", legend=True)
+    _layout(fig, "Performances comparées (base 100)", legend=True)
     return fig
 
 
@@ -180,13 +189,13 @@ def rolling_corr_chart(dates, values, mean_corr):
     dates = list(dates)
     fig = go.Figure()
     fig.add_trace(go.Scatter(
-        x=dates, y=list(values), mode="lines", name="Correlation glissante 60 jours",
+        x=dates, y=list(values), mode="lines", name="Corrélation glissante 60 jours",
         line=dict(color=ACCENT, width=1.8),
-        hovertemplate="Correlation : %{y:+.2f}<extra></extra>"))
+        hovertemplate="Corrélation : %{y:+.2f}<extra></extra>"))
     fig.add_trace(go.Scatter(
         x=[dates[0], dates[-1]], y=[mean_corr, mean_corr], mode="lines",
-        name=f"Moyenne sur la periode ({mean_corr:+.2f})",
+        name=f"Moyenne sur la période ({mean_corr:+.2f})",
         line=dict(color=SLATE, width=1.4, dash="dash"), hoverinfo="skip"))
-    _layout(fig, "Correlation glissante 60 jours", legend=True)
+    _layout(fig, "Corrélation glissante 60 jours", legend=True)
     fig.update_yaxes(range=[-1, 1])
     return fig
