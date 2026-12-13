@@ -59,6 +59,18 @@ class ProductEngine:
         coup = p.coupon; auto = p.autocall; cap = p.capital
         first_call = auto.first_call_year if auto else 0.0
         accrued = bool(coup) and getattr(coup, "nature", "") == "accrued"
+        ann_rate = getattr(coup, "annual_rate", None) if coup else None
+        cb_step = float(getattr(coup, "barrier_step", 0.0) or 0.0) if coup else 0.0
+        cb_period = float(getattr(coup, "barrier_step_period", 0.0) or 0.0) if coup else 0.0
+        c_below = bool(coup) and getattr(coup, "direction", "above") == "below"
+        a_below = bool(auto) and getattr(auto, "direction", "above") == "below"
+        reserve = bool(coup) and getattr(coup, "nature", "") == "reserve"
+        target = getattr(auto, "target_coupons", None) if auto else None
+        n_guar = int(getattr(coup, "guaranteed_periods", 0) or 0) if coup else 0
+        sched = sorted(auto.barrier_schedule) if (auto and getattr(auto, "barrier_schedule", None)) else None
+        part = float(getattr(cap, "participation", 0.0) or 0.0) if cap else 0.0
+        part_cap = getattr(cap, "participation_cap", None) if cap else None
+        loss_floor = getattr(cap, "loss_floor", None) if cap else None
 
         status = np.empty(n, dtype=object)
         payoff = np.zeros(n)         # flux nominaux (non actualises)
@@ -88,25 +100,42 @@ class ProductEngine:
             w = ratio[:, k]
             disc = np.exp(-r * t)
             n_periods = k + 1                       # constatations ecoulees
-            acc = coup.rate * n_periods if accrued else 0.0
+            # Gain capitalise : taux annuel x temps ecoule (valable aussi pour des dates irregulieres).
+            # Sans taux annuel, ancien calcul : taux par periode x nombre de constatations.
+            if accrued:
+                acc = ann_rate * t if ann_rate is not None else coup.rate * n_periods
+            else:
+                acc = 0.0
+
+            # Barriere de coupon, eventuellement evolutive (paliers)
+            cbar_t = coup.barrier if coup else 0.0
+            if coup and cb_step != 0 and cb_period > 0:
+                cbar_t = max(coup.barrier - cb_step * float(np.floor(t / cb_period + 1e-6)), 0.0)
 
             prob_alive_before[k] = alive.mean()
-            if coup: prob_below_coupon[k] = float(np.mean(w < coup.barrier))
+            if coup: prob_below_coupon[k] = float(np.mean((w > cbar_t) if c_below else (w < cbar_t)))
             if cap:  prob_below_capital[k] = float(np.mean(w < cap.barrier))
 
             # ---------------- COUPON en cours de vie ----------------
-            if coup and not accrued:
-                if coup.nature == "guaranteed":
+            if coup and reserve:
+                # Coupons MIS EN RESERVE : garantis les premieres periodes, puis conditionnels.
+                # Rien n'est verse en cours de vie, la reserve est payee a la sortie.
+                ok_r = (w <= cbar_t) if c_below else (w >= cbar_t)
+                add_r = alive & (ok_r if k >= n_guar else np.ones(n, dtype=bool))
+                coupons[add_r] += coup.rate
+            if coup and not accrued and not reserve:
+                if coup.nature == "guaranteed" or k < n_guar:
                     coupons[alive] += coup.rate
                     pv[alive] += coup.rate * disc
                 else:
-                    hit = alive & (w >= coup.barrier)
+                    ok_c = (w <= cbar_t) if c_below else (w >= cbar_t)
+                    hit = alive & ok_c
                     if coup.memory:
                         add = coup.rate * (1 + memory_count)
                         coupons[hit] += add[hit]
                         pv[hit] += add[hit] * disc
                         memory_count[hit] = 0
-                        memory_count[alive & (w < coup.barrier)] += 1
+                        memory_count[alive & ~ok_c] += 1
                     else:
                         coupons[hit] += coup.rate
                         pv[hit] += coup.rate * disc
@@ -123,8 +152,16 @@ class ProductEngine:
                     bar = max(auto.barrier - auto.step_down * n_steps, 0.0)
                 else:
                     bar = max(auto.barrier - auto.step_down * elapsed, 0.0)
+                if sched:
+                    # Table date par date : la derniere ligne dont l'annee est <= t s'applique
+                    for ts, bs in sched:
+                        if t >= ts - 1e-9:
+                            bar = float(bs)
                 barrier_path[k] = bar
-                called = alive & (w >= bar)
+                if target is not None:
+                    called = alive & (coupons >= float(target) - 1e-9)
+                else:
+                    called = alive & ((w <= bar) if a_below else (w >= bar))
                 prob_recall[k] = called.mean()
                 status[called] = "autocall"
                 call_time[called] = t
@@ -133,6 +170,9 @@ class ProductEngine:
                     coupons[called] = acc
                     payoff[called] = 1.0 + acc
                     pv[called] += (1.0 + acc) * disc
+                elif reserve:
+                    payoff[called] = 1.0 + coupons[called]
+                    pv[called] += (1.0 + coupons[called]) * disc
                 else:
                     payoff[called] = 1.0 + coupons[called]
                     pv[called] += 1.0 * disc
@@ -151,7 +191,21 @@ class ProductEngine:
                 status[protected] = "maturity"
                 status[lost] = "loss"
 
-                if accrued:
+                if part > 0 and cap:
+                    # Participation a la hausse + plancher eventuel. Elle REMPLACE le gain capitalise
+                    # (Athena) et la reserve (Target) : seuls les coupons deja encaisses restent acquis.
+                    gp = part * np.maximum(wT - 1.0, 0.0)
+                    if part_cap is not None:
+                        gp = np.minimum(gp, float(part_cap))
+                    paid = np.zeros(n) if (accrued or reserve) else coupons     # deja encaisses (et actualises)
+                    low = wT if loss_floor is None else np.maximum(wT, float(loss_floor))
+                    payoff[protected] = 1.0 + gp[protected] + paid[protected]
+                    pv[protected] += (1.0 + gp[protected]) * disc
+                    coupons[protected] = paid[protected] + gp[protected]
+                    coupons[lost] = paid[lost]
+                    payoff[lost] = low[lost] + paid[lost]
+                    pv[lost] += low[lost] * disc
+                elif accrued:
                     # Gain verse seulement au-dessus de la barriere de gain ; entre les deux
                     # barrieres, le capital est rendu sans coupon.
                     g = protected if gain_bar is None else (protected & (wT >= gain_bar))
@@ -163,6 +217,13 @@ class ProductEngine:
                     payoff[nogain] = 1.0
                     pv[nogain] += 1.0 * disc
                     # Perte au terme : le coupon capitalise n'est jamais verse.
+                    coupons[lost] = 0.0
+                    payoff[lost] = wT[lost]
+                    pv[lost] += wT[lost] * disc
+                elif reserve:
+                    # Reserve versee au terme si le capital est protege ; perdue sinon
+                    payoff[protected] = 1.0 + coupons[protected]
+                    pv[protected] += (1.0 + coupons[protected]) * disc
                     coupons[lost] = 0.0
                     payoff[lost] = wT[lost]
                     pv[lost] += wT[lost] * disc
