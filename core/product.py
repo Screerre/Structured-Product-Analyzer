@@ -57,7 +57,7 @@ class StructuredProduct:
     name: str = "autocall_single"
     maturity_years: float = 5.0
     underlying: Underlying = None
-    frequency: Literal["monthly","quarterly","semiannual","annual"] = "annual"  # constatation
+    frequency: Literal["daily","monthly","quarterly","semiannual","annual"] = "annual"  # constatation
     start_date: str = ""                          # date de lancement (info / calendrier)
     coupon: Optional[Coupon] = None
     autocall: Optional[Autocall] = None
