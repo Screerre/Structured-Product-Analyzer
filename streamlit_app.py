@@ -32,6 +32,8 @@ NATURE_LABEL = {
 
 # Nombre de trajectoires fixe : le CGP n'a pas a le choisir
 N_SIMS = 20000
+# Constatation quotidienne : ~3 000 dates par trajectoire, on limite les trajectoires (memoire)
+DAILY_SIMS = 10000
 
 # Prime de risque actions retenue (CAPM, beta = 1 pour un indice large)
 PRIME_RISQUE = 0.05
@@ -149,7 +151,7 @@ def product_form(prefix: str, defaults: dict):
     c5, c6 = st.columns(2)
     init_state(f"{prefix}_mat", float(defaults["maturity"]))
     maturity = c5.number_input("Maturité (ans)", step=0.25, format="%.2f", key=f"{prefix}_mat")
-    init_state(f"{prefix}_freq", list(FREQ_LABEL.keys())[3])
+    init_state(f"{prefix}_freq", "annual")
     frequency = c6.selectbox("Constatation", list(FREQ_LABEL.keys()),
                              format_func=lambda k: FREQ_LABEL[k], key=f"{prefix}_freq")
     start = st.date_input("Date de lancement", value=date.today(), key=f"{prefix}_start")
@@ -269,10 +271,9 @@ tab_one, tab_cmp, tab_corr, tab_syn = st.tabs(
 
 # ----- ONGLET 1 -----
 with tab_one:
-    n_sims = N_SIMS
-
     prod, spec, r, spot, name = product_form("S", dict(title="Produit", vol=0.20, maturity=8.0,
                                                        coupon=0.06, stepdown=True))
+    n_sims = DAILY_SIMS if prod.frequency == "daily" else N_SIMS
     drift = expected_return(r)
 
     if not spec.get("ready", True):
@@ -307,6 +308,8 @@ with tab_one:
             df = an.per_date_table(res, start_date=prod.start_date)
             cols = [c for c in ["Échéance", "Date", "Rappel cumulé"] if c in df.columns]
             df = df[cols]
+            if len(df) > 400:            # constatation quotidienne : une ligne par mois de bourse
+                df = df.iloc[20::21]
             st.dataframe(df, use_container_width=True, hide_index=True,
                          height=min(560, 40 + 35 * len(df)))
             st.download_button("CSV", df.to_csv(index=False).encode("utf-8"),
@@ -326,7 +329,6 @@ with tab_one:
 # ----- ONGLET 2 -----
 with tab_cmp:
     st.markdown("Configure deux produits et compare-les côte à côte.")
-    n_sims_c = N_SIMS
 
     colA, colB = st.columns(2)
     with colA:
@@ -345,8 +347,10 @@ with tab_cmp:
     elif st.button("Comparer", type="primary", key="run_cmp"):
         with st.spinner("Simulation..."):
             # Meme graine pour A et B : l'ecart mesure vient des parametres, pas du bruit.
-            calA, resA, stA = run_product(pA, specA, rA, spA, int(n_sims_c), seed=42, drift=driftA)
-            calB, resB, stB = run_product(pB, specB, rB, spB, int(n_sims_c), seed=42, drift=driftB)
+            nA = DAILY_SIMS if pA.frequency == "daily" else N_SIMS
+            nB = DAILY_SIMS if pB.frequency == "daily" else N_SIMS
+            calA, resA, stA = run_product(pA, specA, rA, spA, nA, seed=42, drift=driftA)
+            calB, resB, stB = run_product(pB, specB, rB, spB, nB, seed=42, drift=driftB)
 
         show_approx("A")
         show_approx("B")
@@ -378,7 +382,7 @@ with tab_corr:
 
     def _on_corr_preset(slot: str):
         p = st.session_state[f"corr_p{slot}"]
-        if p != "Personnalisé":
+        if PRESET_TICKERS.get(p):
             st.session_state[f"corr_t{slot}"] = PRESET_TICKERS[p]
 
     init_state("corr_p1", PRESET_KEYS[0])
