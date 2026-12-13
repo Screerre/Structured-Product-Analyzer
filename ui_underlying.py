@@ -38,7 +38,7 @@ def _init(key, default):
 # ==================================================================
 def _on_preset(prefix: str):
     p = st.session_state[f"{prefix}_preset"]
-    if p != "Personnalise":
+    if PRESET_TICKERS.get(p):          # la presélection « personnalisée » a un ticker vide
         st.session_state[f"{prefix}_ticker"] = PRESET_TICKERS[p]
     _refresh_single(prefix)
 
@@ -54,7 +54,7 @@ def _refresh_single(prefix: str):
     try:
         v, d, info = fetch_market_data(tkr, LOOKBACKS[win])
     except Exception as exc:
-        st.session_state[f"{prefix}_info"] = f"Echec : {exc}"
+        st.session_state[f"{prefix}_info"] = f"Échec : {exc}"
         st.session_state[f"{prefix}_ok"] = False
         return
     if v is not None:
@@ -82,7 +82,7 @@ def _refresh_basket(prefix: str):
     try:
         res = fetch_basket(tuple(t for t, _ in rows), LOOKBACKS[win])
     except Exception as exc:
-        res = {"ok": False, "info": f"Echec : {exc}"}
+        res = {"ok": False, "info": f"Échec : {exc}"}
     if res.get("ok"):
         wmap = dict(rows)
         w = np.array([wmap[t] for t in res["tickers"]], dtype=float)
@@ -103,28 +103,28 @@ def underlying_form(prefix: str, default_vol: float = 0.20) -> dict:
     _init(f"{prefix}_decpts", 0.0)
     _init(f"{prefix}_decrate", 0.0)
     dec_pts = d1.number_input(
-        "Decrement (points/an)", step=1.0, format="%.2f", key=f"{prefix}_decpts",
-        help="Convention marche francaise. 50 points coutent 5% a un indice base 1000, "
-             "mais 7,1% si l'indice tombe a 700 : le prelevement se durcit quand le "
-             "marche baisse, donc quand la barriere de capital est menacee.")
-    dec_rate = d2.number_input("Decrement (%/an)", step=0.001, format="%.5f",
+        "Décrément (points/an)", step=1.0, format="%.2f", key=f"{prefix}_decpts",
+        help="Convention marché française. 50 points coûtent 5% à un indice base 1000, "
+             "mais 7,1% si l'indice tombe à 700 : le prélèvement se durcit quand le "
+             "marché baisse, donc quand la barrière de capital est menacée.")
+    dec_rate = d2.number_input("Décrément (%/an)", step=0.001, format="%.5f",
                                key=f"{prefix}_decrate", disabled=(dec_pts > 0))
 
     # ---------------- Mode 1 : ticker unique ----------------
     if mode == "Indice unique":
         _init(f"{prefix}_preset", PRESET_KEYS[0])
-        _init(f"{prefix}_ticker", PRESET_TICKERS[st.session_state[f"{prefix}_preset"]])
+        _init(f"{prefix}_ticker", PRESET_TICKERS.get(st.session_state[f"{prefix}_preset"], ""))
         _init(f"{prefix}_win", "500 jours (2 ans)")
         _init(f"{prefix}_voln", float(default_vol))
         _init(f"{prefix}_divn", 0.03)
 
-        preset = st.selectbox("Preselection", PRESET_KEYS, key=f"{prefix}_preset",
+        preset = st.selectbox("Présélection", PRESET_KEYS, key=f"{prefix}_preset",
                               on_change=_on_preset, args=(prefix,))
         ticker = st.text_input("Ticker", key=f"{prefix}_ticker",
                                on_change=_refresh_single, args=(prefix,))
-        st.selectbox("Fenetre de calibration", list(LOOKBACKS.keys()), key=f"{prefix}_win",
+        st.selectbox("Fenêtre de calibration", list(LOOKBACKS.keys()), key=f"{prefix}_win",
                      on_change=_refresh_single, args=(prefix,))
-        st.button("Forcer la recuperation", key=f"{prefix}_fetch",
+        st.button("Forcer la récupération", key=f"{prefix}_fetch",
                   on_click=_refresh_single, args=(prefix,))
 
         info = st.session_state.get(f"{prefix}_info")
@@ -132,11 +132,11 @@ def underlying_form(prefix: str, default_vol: float = 0.20) -> dict:
             (st.success if st.session_state.get(f"{prefix}_ok") else st.warning)(info)
 
         c1, c2 = st.columns(2)
-        vol = c1.number_input("Volatilite", step=0.00001, format="%.5f", key=f"{prefix}_voln")
+        vol = c1.number_input("Volatilité", step=0.00001, format="%.5f", key=f"{prefix}_voln")
         div = c2.number_input("Dividende", step=0.00001, format="%.5f", key=f"{prefix}_divn",
                               disabled=(dec_pts > 0 or dec_rate > 0))
 
-        name = preset if preset != "Personnalise" else (ticker or "Sous-jacent")
+        name = preset if PRESET_TICKERS.get(preset) else (ticker or "Sous-jacent")
         return {"mode": "single", "ready": bool(str(ticker).strip()), "name": name,
                 "ticker": ticker, "vol": float(vol),
                 "div": 0.0 if (dec_pts or dec_rate) else float(div),
@@ -163,13 +163,13 @@ def underlying_form(prefix: str, default_vol: float = 0.20) -> dict:
 
     total = float(pd.to_numeric(edited["Poids (%)"], errors="coerce").fillna(0).sum())
     cA, cB, cC = st.columns([2, 2, 1])
-    cA.selectbox("Fenetre de calibration", list(LOOKBACKS.keys()), key=f"{prefix}_bwin")
+    cA.selectbox("Fenêtre de calibration", list(LOOKBACKS.keys()), key=f"{prefix}_bwin")
     cB.selectbox("Rebalancement", list(REBAL.keys()), key=f"{prefix}_rebal",
-                 help="Un panier rebalance n'a pas la meme dynamique qu'un buy and hold. "
-                      "Les indices de marche sont quasi tous rebalances trimestriellement.")
+                 help="Un panier rebalancé n'a pas la même dynamique qu'un buy and hold. "
+                      "Les indices de marché sont quasi tous rebalancés trimestriellement.")
     cC.metric("Somme", f"{total:.1f}%")
     if abs(total - 100.0) > 0.01:
-        st.caption(f"Somme a {total:.2f}%, les poids seront renormalises a 100%.")
+        st.caption(f"Somme à {total:.2f}%, les poids seront renormalisés à 100%.")
 
     st.button("Calibrer le panier", key=f"{prefix}_bfetch", type="secondary",
               on_click=_refresh_basket, args=(prefix,))
@@ -191,31 +191,31 @@ def underlying_form(prefix: str, default_vol: float = 0.20) -> dict:
 
     m = st.columns(3)
     m[0].metric("Vol du panier", f"{bvol*100:.1f}%")
-    m[1].metric("Vol moyenne ponderee", f"{avg_vol*100:.1f}%")
+    m[1].metric("Vol moyenne pondérée", f"{avg_vol*100:.1f}%")
     m[2].metric("Gain de diversification", f"{(1 - bvol/avg_vol)*100:.1f}%")
-    st.caption("L'ecart entre les deux vols mesure la diversification reelle. S'il est "
-               "faible, les secteurs affiches ne sont qu'un seul facteur de risque. "
-               "Correlation historique de temps calme : elle monte vers 1 dans les krachs, "
-               "donc ce gain est surestime dans les scenarios de perte.")
+    st.caption("L'écart entre les deux vols mesure la diversification réelle. S'il est "
+               "faible, les secteurs affichés ne sont qu'un seul facteur de risque. "
+               "Corrélation historique de temps calme : elle monte vers 1 dans les krachs, "
+               "donc ce gain est surestimé dans les scénarios de perte.")
 
-    with st.expander("Matrice de correlation"):
+    with st.expander("Matrice de corrélation"):
         st.dataframe(
             pd.DataFrame(res["corr"], index=res["tickers"], columns=res["tickers"])
             .style.format("{:+.2f}").background_gradient(cmap="RdYlGn_r", vmin=-1, vmax=1),
             use_container_width=True)
 
-    with st.expander("Backtest de l'indice reconstitue"):
+    with st.expander("Backtest de l'indice reconstitué"):
         rebal_y = REBAL[st.session_state[f"{prefix}_rebal"]]
         brut = reconstruct_index(res["closes"], w, rebalance=REBAL_PANDAS[rebal_y])
         serie = reconstruct_index(res["closes"], w, rebalance=REBAL_PANDAS[rebal_y],
                                   decrement_points=dec_pts, decrement_rate=dec_rate)
-        st.line_chart(pd.DataFrame({"Sans decrement": brut, "Avec decrement": serie}))
+        st.line_chart(pd.DataFrame({"Sans décrément": brut, "Avec décrément": serie}))
         if dec_pts or dec_rate:
             drag = (brut.iloc[-1] - serie.iloc[-1]) / brut.iloc[-1]
-            st.caption(f"Cout cumule du decrement : {drag*100:.1f}% du niveau final.")
-        st.caption("Reconstitution ex post a partir des composants actuels. Ce n'est PAS "
-                   "la performance d'un indice reellement publie : les constituants "
-                   "d'aujourd'hui ont ete selectionnes en connaissant le passe.")
+            st.caption(f"Coût cumulé du décrément : {drag*100:.1f}% du niveau final.")
+        st.caption("Reconstitution ex post à partir des composants actuels. Ce n'est PAS "
+                   "la performance d'un indice réellement publié : les constituants "
+                   "d'aujourd'hui ont été sélectionnés en connaissant le passé.")
 
     return {"mode": "basket", "ready": True, "name": "Panier reconstruit",
             "ticker": ", ".join(res["tickers"]),
@@ -239,7 +239,7 @@ def build_simulator(spec: dict, spot: float, r: float, seed=None, drift: float |
     Dans les deux cas `r` reste le taux d'ACTUALISATION : le drift ne le remplace pas.
     """
     if not spec.get("ready", True):
-        raise ValueError("Sous-jacent non calibre.")
+        raise ValueError("Sous-jacent non calibré.")
 
     if spec.get("mode") == "basket":
         return BasketSimulator(
@@ -250,14 +250,16 @@ def build_simulator(spec: dict, spot: float, r: float, seed=None, drift: float |
             decrement_points=spec["dec_pts"], decrement_rate=spec["dec_rate"],
             steps_per_year=52, seed=seed)
 
-    # Mono-actif avec decrement en points : BasketSimulator a un constituant,
-    # car le decrement en points est path-dependent et demande une grille fine.
-    if spec.get("dec_pts"):
+    # Mono-actif avec decrement (en points OU en %) : BasketSimulator a un constituant,
+    # car le decrement est retranche au niveau sur une grille fine. Sans cela, un decrement
+    # en % etait ignore (le dividende etait mis a 0 puis plus rien n'etait retranche).
+    if spec.get("dec_pts") or spec.get("dec_rate"):
         return BasketSimulator(
             spot=spot, r=r, drift=drift,
             weights=[1.0], sigmas=[spec["vol"]], corr=[[1.0]],
             total_return=True, rebalance_years=None,
-            decrement_points=spec["dec_pts"], steps_per_year=52, seed=seed)
+            decrement_points=spec.get("dec_pts", 0.0), decrement_rate=spec.get("dec_rate", 0.0),
+            steps_per_year=52, seed=seed)
 
     return MarketSimulator(spot=spot, r=r, sigma=spec["vol"], div_yield=spec["div"],
                            seed=seed, drift=drift)
