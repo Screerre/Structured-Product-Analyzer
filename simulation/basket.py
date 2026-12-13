@@ -25,6 +25,10 @@ from __future__ import annotations
 
 import numpy as np
 
+# Au-dela de ce nombre de valeurs (trajectoires x dates), la sortie est stockee en float32
+# (constatation quotidienne sur 12 ans : sinon plusieurs centaines de Mo).
+_BIG = 5_000_000
+
 
 class BasketSimulator:
     """
@@ -46,8 +50,9 @@ class BasketSimulator:
     decrement_points  prelevement en POINTS par an, retranche au niveau
     decrement_rate    prelevement en POURCENTAGE par an (exclusif du precedent)
     steps_per_year    finesse de la grille de diffusion. 52 suffit pour un decrement
-                      en points ; monter a 252 si un jour tu ajoutes une barriere
-                      americaine (observation continue).
+                      en points ; la grille contient en plus toutes les dates de
+                      constatation (en quotidien, le decrement est donc retranche
+                      chaque jour de bourse).
     batch_size        nombre de trajectoires traitees en memoire simultanement
     """
 
@@ -139,7 +144,9 @@ class BasketSimulator:
 
         k = self.w.size
         mu_i = self.mu - self.q - 0.5 * self.sigma ** 2   # drift log par constituant
-        out = np.empty((n_sims, times.size), dtype=float)
+        # Gros volume (constatation quotidienne) : stockage float32 ; les calculs restent en float64
+        out_dtype = float if n_sims * times.size <= _BIG else np.float32
+        out = np.empty((n_sims, times.size), dtype=out_dtype)
 
         for start in range(0, n_sims, self.batch_size):
             m = min(self.batch_size, n_sims - start)
