@@ -1,5 +1,10 @@
 import numpy as np
 
+# Au-dela de ce nombre de valeurs (trajectoires x dates), on simule par blocs et on stocke
+# en float32 : une constatation quotidienne sur 12 ans pese sinon plusieurs centaines de Mo.
+_BIG = 5_000_000
+_BLOCK = 2_000
+
 
 class MarketSimulator:
     """
@@ -32,8 +37,20 @@ class MarketSimulator:
     def simulate_paths(self, times, n_sims: int) -> np.ndarray:
         times = np.asarray(times, dtype=float)
         dts = np.diff(np.concatenate([[0.0], times]))
-        Z = self.rng.standard_normal((n_sims, len(times)))
         drift = (self.mu - self.q - 0.5 * self.sigma ** 2) * dts
-        diff = self.sigma * np.sqrt(dts)[None, :] * Z
-        log_cum = np.cumsum(drift[None, :] + diff, axis=1)
-        return self.spot * np.exp(log_cum)
+        vol_dt = self.sigma * np.sqrt(dts)[None, :]
+
+        if n_sims * times.size <= _BIG:
+            Z = self.rng.standard_normal((n_sims, len(times)))
+            diff = vol_dt * Z
+            log_cum = np.cumsum(drift[None, :] + diff, axis=1)
+            return self.spot * np.exp(log_cum)
+
+        # Gros volume (constatation quotidienne) : blocs de trajectoires, stockage float32
+        out = np.empty((n_sims, times.size), dtype=np.float32)
+        for a in range(0, n_sims, _BLOCK):
+            m = min(_BLOCK, n_sims - a)
+            Z = self.rng.standard_normal((m, len(times)))
+            log_cum = np.cumsum(drift[None, :] + vol_dt * Z, axis=1)
+            out[a:a + m] = self.spot * np.exp(log_cum)
+        return out
