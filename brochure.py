@@ -158,6 +158,33 @@ _BENIN = re.compile(r"niveau absolu|\d+ ?h ?\d*|heure|francfort|d[ée]cal[ée]|p
 _MOYENNE = re.compile(r"moyenne|moyenn[ée]|average|relev[ée]s? (hebdo|quotid|mensuel)", re.I)
 
 
+# Seuil de perte en capital lu directement dans le texte (filet independant du modele de langage).
+# Les brochures l'ecrivent soit en niveau (« 60 % du Niveau Initial »), soit en baisse (« baisse superieure a 40 % »).
+_NUM = r"(\d+(?:[.,]\d+)?)"
+_CAP_PATTERNS = [
+    # « Seuil de perte en capital a l'echeance (-50% de performance ...) » : une baisse
+    (rf"(?:seuil|barri[eè]re) de perte en capital[^.()]{{0,60}}\(\s*[-−–]\s*{_NUM} ?%", "baisse"),
+    # « Barriere de perte en capital (60 %) » ou « ... a 60 % du niveau initial » : un niveau
+    (rf"(?:seuil|barri[eè]re) de perte en capital[^.()]{{0,60}}\(\s*{_NUM} ?%\)", "niveau"),
+    # A la date finale : « si l'indice ne subit pas de baisse strictement superieure a 50 % »
+    (rf"(?:observation finale|constatation finale|[ée]valuation finale|[ée]ch[ée]ance)[^.]{{0,260}}?baisse (?:strictement )?(?:sup[ée]rieure|de plus) (?:à|de) {_NUM} ?%", "baisse"),
+    (rf"(?:observation finale|constatation finale|[ée]valuation finale)[^.]{{0,260}}?(?:inf[ée]rieur|sup[ée]rieur)[^.]{{0,20}}?(?:à|a) {_NUM} ?% (?:de son|du) (?:niveau|cours)", "niveau"),
+]
+
+
+def detect_capital_barrier(text: str):
+    """Niveaux (en % du niveau initial) trouves dans le texte comme seuil de perte en capital a l'echeance."""
+    flat = re.sub(r"\s+", " ", text or "")
+    out = set()
+    for pat, kind in _CAP_PATTERNS:
+        for m in re.finditer(pat, flat, re.I):
+            v = float(m.group(1).replace(",", "."))
+            lvl = 100.0 - v if kind == "baisse" else v
+            if 0 < lvl < 100:
+                out.add(round(lvl, 2))
+    return sorted(out)
+
+
 def split_autres(items):
     """(bénins, à promouvoir). Une phrase qui touche aux montants n'a pas le droit de rester « autre »."""
     benins, promus = [], []
@@ -260,6 +287,7 @@ def extract_brochure(pdf_bytes: bytes, filename: str) -> dict:
         except Exception as exc:                       # la double lecture est un plus, pas un prerequis
             raw["_ecarts_err"] = f"{type(exc).__name__}"
     raw["_sentinelles"] = detect_sentinels(text)
+    raw["_cap_barrier"] = detect_capital_barrier(text)
     return raw
 
 
@@ -457,6 +485,23 @@ def clean(raw: dict) -> dict:
         if ph not in inconnus:
             inconnus.append(ph)
     d["mecanismes_non_reconnus"] = inconnus[:8]
+    # Barriere de perte en capital : controle direct dans le texte. Le seuil le plus bas cite autour de la date
+    # finale est la barriere de perte (les seuils plus hauts sont ceux du gain ou du coupon).
+    cands = [float(x) for x in (raw.get("_cap_barrier") or [])]
+    if cands and d["famille_produit"] not in NO_RECALL_FAMILIES:
+        k_txt = min(cands)
+        lu_prot, lu_bar = d["protection_capital"], d["barriere_capital_pct"]
+        if lu_bar is None or lu_prot is False:
+            d["protection_capital"] = True
+            d["barriere_capital_pct"] = k_txt
+            d["ecarts"] = (d["ecarts"] + [{"champ": "barriere_capital_pct",
+                "lu": "absente" if lu_bar is None else f"{lu_bar:g} %, sans protection",
+                "brochure": f"{k_txt:g} % (appliqué)",
+                "extrait": "Seuil de perte en capital relevé dans le texte de la brochure"}])[:8]
+        elif lu_bar and all(abs(lu_bar - c) > 0.5 for c in cands):
+            d["ecarts"] = (d["ecarts"] + [{"champ": "barriere_capital_pct", "lu": f"{lu_bar:g} %",
+                "brochure": " ou ".join(f"{c:g} %" for c in cands),
+                "extrait": "Le seuil lu ne figure pas dans le texte de la brochure : à vérifier"}])[:8]
     # Mecanismes executables SEULEMENT si leur champ a ete lu : sinon la sentinelle bloque
     manque = []
     if "CPN-13" in d["briques"] and not d["coupon_unique_sortie_pct"]:
