@@ -71,6 +71,13 @@ class ProductEngine:
         part = float(getattr(cap, "participation", 0.0) or 0.0) if cap else 0.0
         part_cap = getattr(cap, "participation_cap", None) if cap else None
         loss_floor = getattr(cap, "loss_floor", None) if cap else None
+        lump = float(getattr(coup, "exit_lump", 0.0) or 0.0) if coup else 0.0
+        first_obs = float(getattr(coup, "first_obs_year", 0.0) or 0.0) if coup else 0.0
+        c_sched = sorted(coup.barrier_schedule) if (coup and getattr(coup, "barrier_schedule", None)) else None
+        rec_bonus = float(getattr(auto, "exit_bonus", 0.0) or 0.0) if auto else 0.0
+        bonus_repl = bool(getattr(auto, "bonus_replaces_coupon", False)) if auto else False
+        last_call = getattr(auto, "last_call_year", None) if auto else None
+        fb_tiers = sorted(getattr(cap, "final_bonus_tiers", None) or []) if cap else []
 
         status = np.empty(n, dtype=object)
         payoff = np.zeros(n)         # flux nominaux (non actualises)
@@ -111,6 +118,12 @@ class ProductEngine:
             cbar_t = coup.barrier if coup else 0.0
             if coup and cb_step != 0 and cb_period > 0:
                 cbar_t = max(coup.barrier - cb_step * float(np.floor(t / cb_period + 1e-6)), 0.0)
+            if c_sched:
+                for ts_, bs_ in c_sched:
+                    if t >= ts_ - 1e-9:
+                        cbar_t = float(bs_)
+            obs_on = t >= first_obs - 1e-9           # CPN-14 : coupon observe a partir de cette date
+            paid_now = np.zeros(n)                   # coupon verse CETTE date (pour la prime de remplacement)
 
             prob_alive_before[k] = alive.mean()
             if coup: prob_below_coupon[k] = float(np.mean((w > cbar_t) if c_below else (w < cbar_t)))
@@ -122,28 +135,36 @@ class ProductEngine:
                 # Rien n'est verse en cours de vie, la reserve est payee a la sortie.
                 ok_r = (w <= cbar_t) if c_below else (w >= cbar_t)
                 add_r = alive & (ok_r if k >= n_guar else np.ones(n, dtype=bool))
+                if not obs_on and k >= n_guar:
+                    add_r = np.zeros(n, dtype=bool)
                 coupons[add_r] += coup.rate
+                paid_now[add_r] = coup.rate
             if coup and not accrued and not reserve:
                 if coup.nature == "guaranteed" or k < n_guar:
                     coupons[alive] += coup.rate
                     pv[alive] += coup.rate * disc
                 else:
                     ok_c = (w <= cbar_t) if c_below else (w >= cbar_t)
+                    if not obs_on:
+                        ok_c = np.zeros(n, dtype=bool)
                     hit = alive & ok_c
                     if coup.memory:
                         add = coup.rate * (1 + memory_count)
                         coupons[hit] += add[hit]
                         pv[hit] += add[hit] * disc
+                        paid_now[hit] = add[hit]
                         memory_count[hit] = 0
-                        memory_count[alive & ~ok_c] += 1
+                        if obs_on:
+                            memory_count[alive & ~ok_c] += 1
                     else:
                         coupons[hit] += coup.rate
                         pv[hit] += coup.rate * disc
+                        paid_now[hit] = coup.rate
             # En mode "accrued" on ne verse rien ici : le coupon est capitalise
             # et sera regle en une fois a la sortie, actualise a la bonne date.
 
             # ---------------- AUTOCALL ----------------
-            if ev.is_autocall:
+            if ev.is_autocall and (last_call is None or t <= float(last_call) + 1e-9 or ev.is_maturity):
                 elapsed = t - first_call
                 period = float(getattr(auto, "step_period_years", 0.0) or 0.0)
                 if period > 0:
@@ -176,6 +197,20 @@ class ProductEngine:
                 else:
                     payoff[called] = 1.0 + coupons[called]
                     pv[called] += 1.0 * disc
+
+                # CPN-16 : prime forfaitaire au rappel ; CPN-13 : coupon unique de sortie
+                if rec_bonus > 0:
+                    if bonus_repl and not accrued and not reserve:
+                        coupons[called] -= paid_now[called]
+                        payoff[called] -= paid_now[called]
+                        pv[called] -= paid_now[called] * disc
+                    payoff[called] += rec_bonus
+                    pv[called] += rec_bonus * disc
+                    coupons[called] += rec_bonus
+                if lump > 0:
+                    payoff[called] += lump
+                    pv[called] += lump * disc
+                    coupons[called] += lump
 
                 alive[called] = False
 
@@ -218,20 +253,41 @@ class ProductEngine:
                     pv[nogain] += 1.0 * disc
                     # Perte au terme : le coupon capitalise n'est jamais verse.
                     coupons[lost] = 0.0
-                    payoff[lost] = wT[lost]
-                    pv[lost] += wT[lost] * disc
+                    lowA = wT if loss_floor is None else np.maximum(wT, float(loss_floor))
+                    payoff[lost] = lowA[lost]
+                    pv[lost] += lowA[lost] * disc
                 elif reserve:
                     # Reserve versee au terme si le capital est protege ; perdue sinon
                     payoff[protected] = 1.0 + coupons[protected]
                     pv[protected] += (1.0 + coupons[protected]) * disc
                     coupons[lost] = 0.0
-                    payoff[lost] = wT[lost]
-                    pv[lost] += wT[lost] * disc
+                    lowR = wT if loss_floor is None else np.maximum(wT, float(loss_floor))
+                    payoff[lost] = lowR[lost]
+                    pv[lost] += lowR[lost] * disc
                 else:
                     payoff[protected] = 1.0 + coupons[protected]
                     pv[protected] += 1.0 * disc
-                    payoff[lost] = wT[lost] + coupons[lost]
-                    pv[lost] += wT[lost] * disc
+                    lowC = wT if loss_floor is None else np.maximum(wT, float(loss_floor))
+                    payoff[lost] = lowC[lost] + coupons[lost]
+                    pv[lost] += lowC[lost] * disc
+
+                # RMB-10 : prime a l echeance par paliers (capital non perdu)
+                if fb_tiers:
+                    prime = np.zeros(n)
+                    for bar_, pr_ in fb_tiers:
+                        prime[wT >= bar_ - 1e-12] = pr_
+                    gets = surv & (prime > 0) & (wT >= cap.barrier)
+                    if bonus_repl and not accrued and not reserve:
+                        coupons[gets] -= paid_now[gets]
+                        payoff[gets] -= paid_now[gets]
+                        pv[gets] -= paid_now[gets] * disc
+                    payoff[gets] += prime[gets]
+                    pv[gets] += prime[gets] * disc
+                    coupons[gets] += prime[gets]
+                if lump > 0:
+                    payoff[surv] += lump
+                    pv[surv] += lump * disc
+                    coupons[surv] += lump
 
                 alive[:] = False
 
