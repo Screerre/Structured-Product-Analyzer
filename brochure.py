@@ -50,7 +50,7 @@ Cles :
 - sous_jacent : nom de l'indice, de l'action ou du taux (ex. "Euro Stoxx 50", "TEC 10 ans")
 - maturite_ans : duree maximale du produit en annees (nombre)
 - constatations_par_an : nombre de dates de constatation par an (1, 2, 4 ou 12 ; 252 si la constatation est quotidienne), null si les dates sont irregulieres
-- dates_constatation_ans : liste des dates de constatation en annees depuis la constatation initiale quand elles sont IRREGULIERES (ex. [2, 4] pour un rappel possible a 2 ans et 4 ans), sinon null
+- dates_constatation_ans : liste des dates de constatation en annees depuis la constatation initiale quand elles sont IRREGULIERES (ex. [2, 4] pour un rappel possible a 2 ans et 4 ans). Si les dates sont regulieres (trimestrielles, semestrielles, annuelles), mets null et renseigne constatations_par_an
 - coupon_annuel_pct : coupon exprime en % PAR AN du nominal (ex. 7.2). Si la brochure donne un coupon par periode (ex. 1,80% par trimestre), ramene-le a l'annuel (1,80 x 4 = 7.2).
 - type_coupon : "conditionnel" (coupon verse a chaque date si le niveau respecte la condition, type Phoenix), "capitalise" (gain cumule par periode ecoulee et verse uniquement a la sortie, type Athena), "mis_en_reserve" (coupons mis de cote puis verses a la sortie) ou "garanti"
 - barriere_coupon_pct : seuil de versement du coupon en cours de vie. En % du niveau initial (ex. 70) pour un produit actions ; pour un produit de taux, le niveau de taux lui-meme (ex. 4.0 pour 4,00 %). null si le coupon n'est pas conditionnel
@@ -60,6 +60,8 @@ Cles :
 - step_down : true si la barriere de rappel diminue regulierement au fil du temps, sinon false
 - step_down_pts : baisse de la barriere de rappel en points de pourcentage A CHAQUE PALIER, null s'il n'y a pas de step-down
 - step_down_periodicite : "mensuelle", "trimestrielle", "semestrielle" ou "annuelle", null si non precise
+- step_down_derniere_ans : annee (depuis la constatation initiale) de la DERNIERE baisse de la barriere de rappel, quand la baisse s'arrete a une date precise (ex. dernier palier au trimestre 37 = 9.25 ans), null sinon
+- barriere_rappel_plancher_pct : niveau auquel la barriere de rappel est ensuite fixee apres la derniere baisse (ex. 50), null sinon
 - barriere_rappel_par_date : liste d'objets {"annee": nombre, "pct": nombre} quand la barriere de rappel est donnee date par date de maniere non reguliere (ex. [{"annee":2,"pct":105},{"annee":4,"pct":105}]), sinon null
 - barriere_coupon_pas_pts : variation de la barriere de COUPON a chaque palier, en points (positif si elle baisse, NEGATIF si elle monte comme un escalier), null sinon
 - barriere_coupon_pas_periodicite : "mensuelle", "trimestrielle", "semestrielle" ou "annuelle", null sinon
@@ -88,13 +90,66 @@ Cles :
 - rendement_annuel_max_pct : taux de rendement annuel MAXIMUM imprime dans la brochure (TRA ou TRAAB, ex. 4.94), null s'il n'est pas imprime
 - briques : liste des identifiants du CATALOGUE ci-dessous qui decrivent les mecanismes de ce produit. N'utilise que des identifiants presents dans le catalogue, n'en invente jamais.
 - mecanismes_non_reconnus : liste de phrases courtes (5 maximum) decrivant tout mecanisme qui CHANGE LE MONTANT VERSE OU REMBOURSE et qui n'a aucun equivalent dans le catalogue (levier, cliquet, effet airbag particulier...). N'y mets ni les frais, ni la fiscalite, ni l'emetteur, ni les avertissements de risque generiques. Liste vide s'il n'y en a pas.
-- autres_mecanismes : liste de 5 phrases courtes maximum sur des particularites sans effet direct sur le calcul (facultatif), liste vide sinon
+- autres_mecanismes : liste de 5 phrases courtes maximum, UNIQUEMENT pour des particularites qui ne changent AUCUN montant verse ou rembourse (heure d'observation, source du fixing, delai de paiement, mentions juridiques). Tout ce qui change un montant (coupon, bonus, prime, gain, plafond, levier, remboursement) va dans mecanismes_non_reconnus s'il n'a pas de brique, JAMAIS ici. Liste vide sinon
+REGLES SUR LES BRIQUES : un coupon inconditionnel verse UNE SEULE FOIS a la sortie (et non chaque periode) est CPN-13, jamais CPN-01. Un niveau de reference egal au plus bas (ou plus haut) de plusieurs cloture INITIALES est REF-08 ; REF-06 est reserve a un niveau qui evolue en cours de vie. Des coupons observes seulement a partir d'une certaine periode (les premieres periodes ne donnent rien) ajoutent CPN-14.
 """
 
 VERIFY_PROMPT = """Tu verifies une lecture automatique de brochure. On te donne le texte de la brochure puis la lecture JSON.
 Pour chaque valeur de la lecture qui CONTREDIT la brochure, ou pour chaque information importante presente dans la brochure mais lue comme null, ajoute un element a la liste.
 Reponds uniquement par un objet JSON : {"ecarts": [{"champ": "...", "lu": "...", "brochure": "...", "extrait": "phrase courte de la brochure"}]}
-Liste vide si la lecture est exacte. 8 ecarts maximum. Ne commente pas ce qui est correct."""
+Liste vide si la lecture est exacte. 8 ecarts maximum. Ne commente pas ce qui est correct.
+Ne signale PAS comme ecart : un champ null quand l'information est portee par un autre champ (dates regulieres couvertes par constatations_par_an ; barriere de rappel decrite par step_down, step_down_pts, step_down_derniere_ans et barriere_rappel_plancher_pct)."""
+
+
+# ------------------------------------------------------------------
+# Sentinelles : filet de securite deterministe, independant du modele de langage.
+# Un mecanisme qui change un montant et dont la brique manque BLOQUE le calcul (fail-closed).
+# ------------------------------------------------------------------
+SENTINELLES = [
+    (r"coupon inconditionnel[^.]{0,260}(remboursement anticip|[ée]ch[ée]ance|sortie)", "CPN-13",
+     "Coupon inconditionnel versé en une seule fois à la sortie"),
+    (r"plus bas des (trois|deux|quatre|cinq|\d+) (niveaux|cl[ôo]tures)|niveau de r[ée]f[ée]rence[^.]{0,80}plus bas", "REF-08",
+     "Niveau de référence égal au plus bas de plusieurs clôtures initiales"),
+    (r"niveau le plus (haut|bas) (observ|enregistr|constat)|lookback", "REF-06",
+     "Niveau de référence évoluant avec un plus haut ou un plus bas observé"),
+    (r"au gr[ée] de l.[ée]metteur|rappel par l.[ée]metteur|callable", "RCL-06",
+     "Rappel au gré de l'émetteur"),
+    (r"livraison physique|remise d.actions|livr[ée]s? en actions", "RMB-08",
+     "Remboursement par livraison physique"),
+    (r"airbag", None, "Effet airbag"),
+    (r"effet de levier|cliquet", None, "Levier ou cliquet"),
+]
+
+
+def detect_sentinels(text: str):
+    """Renvoie (briques ajoutées, phrases sans brique). Calcul sur le texte brut de la brochure."""
+    flat = re.sub(r"\s+", " ", text or "")
+    ids, libres = set(), []
+    for pat, brick, label in SENTINELLES:
+        if re.search(pat, flat, re.I):
+            if brick:
+                ids.add(brick)
+            else:
+                libres.append(label)
+    return ids, libres
+
+
+# Mots qui trahissent un effet sur les montants ; une phrase benigne les contient rarement
+_PAYOFF_WORDS = re.compile(r"coupon|rembours|gain|prime|bonus|major[ée]|vers[ée]|capital|plafon|levier|"
+                           r"participation|barri[eè]re|perte", re.I)
+_BENIN = re.compile(r"niveau absolu|\d+ ?h ?\d*|heure|francfort|d[ée]cal[ée]|post[ée]rieur|date de paiement|"
+                    r"jours? ouvr|fixing|source|publi", re.I)
+
+
+def split_autres(items):
+    """(bénins, à promouvoir). Une phrase qui touche aux montants n'a pas le droit de rester « autre »."""
+    benins, promus = [], []
+    for s in items or []:
+        if _PAYOFF_WORDS.search(s) and not _BENIN.search(s):
+            promus.append(s)
+        else:
+            benins.append(s)
+    return benins, promus
 
 
 def build_prompt() -> str:
@@ -187,6 +242,7 @@ def extract_brochure(pdf_bytes: bytes, filename: str) -> dict:
             raw["_ecarts"] = _json_from(vr).get("ecarts") or []
         except Exception as exc:                       # la double lecture est un plus, pas un prerequis
             raw["_ecarts_err"] = f"{type(exc).__name__}"
+    raw["_sentinelles"] = detect_sentinels(text)
     return raw
 
 
@@ -319,6 +375,8 @@ def clean(raw: dict) -> dict:
         "step_down_periodicite": (_enum(raw.get("step_down_periodicite"), list(SD_PERIOD_MAP))
                                   if step_down is not False else None),
         "barriere_rappel_par_date": _pairs(raw.get("barriere_rappel_par_date")),
+        "step_down_derniere_ans": _num(raw.get("step_down_derniere_ans"), 0.1, 40),
+        "barriere_rappel_plancher_pct": _num(raw.get("barriere_rappel_plancher_pct"), 0, 200),
         "barriere_coupon_pas_pts": pas_cpn if pas_cpn else None,
         "barriere_coupon_pas_periodicite": per_cpn if pas_cpn else None,
         "protection_capital": protection,
@@ -349,12 +407,45 @@ def clean(raw: dict) -> dict:
         "autres_mecanismes": _text_list(raw.get("autres_mecanismes")),
         "ecarts": [e for e in (raw.get("_ecarts") or []) if isinstance(e, dict)][:8],
     }
+    # Filet de securite : sentinelles du texte brut + phrases « autres » qui touchent aux montants
+    s_ids, s_libres = raw.get("_sentinelles") or (set(), [])
+    d["briques"] = sorted(set(d["briques"]) | set(s_ids))
+    benins, promus = split_autres(d["autres_mecanismes"])
+    d["autres_mecanismes"] = benins
+    inconnus = list(d["mecanismes_non_reconnus"])
+    for ph in list(s_libres) + promus:
+        if ph not in inconnus:
+            inconnus.append(ph)
+    d["mecanismes_non_reconnus"] = inconnus[:8]
     # Une moyenne d'un seul releve n'est pas une moyenne
     if (d["moyenne_obs_nb"] or 0) <= 1:
         d["moyenne_obs_nb"] = None
     if (d["fixing_initial_nb"] or 0) <= 1:
         d["fixing_initial_nb"] = None
+    # Barriere de rappel qui baisse regulierement puis se fixe a un plancher : on construit le tableau
+    # date par date nous-memes (plus fiable que de demander les 40 lignes au modele)
+    if (not d["barriere_rappel_par_date"] and d["step_down"] and d["step_down_pts"]
+            and d["step_down_derniere_ans"] and d["barriere_rappel_pct"] is not None
+            and d["premiere_constatation_rappel_ans"] is not None):
+        d["barriere_rappel_par_date"] = _build_schedule(d)
     return d
+
+
+def _build_schedule(d: dict):
+    period = {"mensuelle": 1 / 12, "trimestrielle": 0.25, "semestrielle": 0.5,
+              "annuelle": 1.0}.get(d.get("step_down_periodicite"))
+    if not period:
+        return None
+    first, last = float(d["premiere_constatation_rappel_ans"]), float(d["step_down_derniere_ans"])
+    if last < first - 1e-9:
+        return None
+    rows, k = [], 0
+    while first + k * period <= last + 1e-9 and k < 120:
+        rows.append((round(first + k * period, 4), round(max(d["barriere_rappel_pct"] - k * d["step_down_pts"], 0.0), 4)))
+        k += 1
+    if d.get("barriere_rappel_plancher_pct") is not None:
+        rows.append((round(first + k * period, 4), float(d["barriere_rappel_plancher_pct"])))
+    return rows or None
 
 
 # ------------------------------------------------------------------
@@ -720,7 +811,7 @@ def brochure_uploader(prefix: str):
                            help="Briques du registre reconnues dans la brochure. Retire celle qui ne "
                                 "correspond pas au produit ; un identifiant absent du registre bloque le calcul.")
             if data.get("mecanismes_non_reconnus"):
-                st.checkbox("Je confirme que les mécanismes sans brique ne changent pas le remboursement",
+                st.checkbox("Je confirme avoir vérifié la brochure : ces mécanismes n'existent pas ou ne changent pas le remboursement",
                             key=f"{prefix}_neutre",
                             help="À cocher seulement après avoir vérifié la brochure : sinon le calcul reste bloqué.")
             st.caption("À modifier si la lecture automatique s'est trompée : le verdict ci-dessus "
