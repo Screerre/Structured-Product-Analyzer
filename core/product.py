@@ -33,6 +33,15 @@ class Coupon:
     direction: Literal["above", "below"] = "above"
     # Nombre de premieres constatations ou le coupon est verse sans condition (coupons garantis)
     guaranteed_periods: int = 0
+    # CPN-13 : coupon INCONDITIONNEL verse en une seule fois a la sortie (rappel ou echeance),
+    # en plus de tout le reste. 0 = aucun.
+    exit_lump: float = 0.0
+    # CPN-14 : le coupon conditionnel n'est observe qu'a partir de cette date (en annees).
+    # Avant, il n'y a ni coupon, ni memoire. 0 = observe des la premiere constatation.
+    first_obs_year: float = 0.0
+    # CPN-15 : barriere de coupon date par date [(annee, niveau), ...]. La derniere ligne dont
+    # l'annee est <= t s'applique. Remplace `barrier` et `barrier_step` quand elle est renseignee.
+    barrier_schedule: Optional[List[Tuple[float, float]]] = None
 
 
 # =========================
@@ -54,6 +63,13 @@ class Autocall:
     # Produit TARGET : rappel des que la somme des coupons mis en reserve atteint cette cible
     # (ex. 0.124 pour 12,40 %). Remplace la barriere de rappel. Avec nature "reserve".
     target_coupons: Optional[float] = None
+    # CPN-16 : prime forfaitaire versee au rappel (ex. 0.02 pour 2 %), quelle que soit la date.
+    exit_bonus: float = 0.0
+    # Derniere date de rappel possible (en annees). None = jusqu'a l'echeance.
+    # Ex. rappel de l'annee 1 a l'annee 5 sur un produit de 10 ans : 5.0
+    last_call_year: Optional[float] = None
+    # Si vrai, la prime REMPLACE le coupon de la date de sortie (sinon elle s'y ajoute).
+    bonus_replaces_coupon: bool = False
 
 
 # =========================
@@ -75,6 +91,9 @@ class CapitalProtection:
     # Plancher de remboursement sous la barriere : rembourse max(niveau, plancher) (ex. 0.80 = au minimum
     # 80 % du capital). None = perte proportionnelle sans plancher.
     loss_floor: Optional[float] = None
+    # RMB-10 : prime a l'echeance par paliers [(barriere, prime), ...] : si le niveau final est
+    # >= barriere (capital non perdu), la prime du palier le plus eleve atteint s'ajoute.
+    final_bonus_tiers: Optional[List[Tuple[float, float]]] = None
 
 
 # =========================
