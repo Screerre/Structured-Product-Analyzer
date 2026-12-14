@@ -29,13 +29,14 @@ FAMILY_LABEL = {
     "autre": "Autre produit",
 }
 
-UNDERLYINGS = ["indice_actions", "action", "panier_pondere", "worst_of", "best_of", "taux", "autre"]
+UNDERLYINGS = ["indice_actions", "action", "panier_pondere", "worst_of", "best_of", "fonds", "taux", "autre"]
 UNDERLYING_LABEL = {
     "indice_actions": "Indice actions",
     "action": "Action",
     "panier_pondere": "Panier pondéré",
     "worst_of": "Panier worst-of (pire valeur)",
     "best_of": "Panier best-of (meilleure valeur)",
+    "fonds": "Fonds (valeur liquidative)",
     "taux": "Taux (TEC, Euribor, CMS...)",
     "autre": "Autre",
 }
@@ -54,7 +55,7 @@ def _pct(x) -> str:
 
 
 _UND_SHORT = {"indice_actions": "indice actions", "action": "action", "panier_pondere": "panier pondéré",
-              "worst_of": "panier worst-of", "best_of": "panier best-of", "taux": "taux",
+              "worst_of": "panier worst-of", "best_of": "panier best-of", "fonds": "fonds", "taux": "taux",
               "autre": "sous-jacent non classé"}
 
 
@@ -111,6 +112,8 @@ def derive_bricks(d: dict) -> set:
         ids.add("BKT-02")
     elif und == "best_of":
         ids.add("BKT-03")
+    elif und == "fonds":
+        ids.add("UND-11")
     elif und == "autre":
         ids.add("UND-99")                      # absent du registre : mécanisme inconnu
     if agg == "worst_of":
@@ -146,6 +149,16 @@ def derive_bricks(d: dict) -> set:
         ids.add("CPN-06")
     if d.get("coupons_garantis_nb"):
         ids.add("CPN-09")
+    if d.get("coupon_unique_sortie_pct"):
+        ids.add("CPN-13")
+    if d.get("coupon_observe_depuis_ans"):
+        ids.add("CPN-14")
+    if d.get("barriere_coupon_par_date"):
+        ids.add("CPN-15")
+    if d.get("prime_rappel_pct"):
+        ids.add("CPN-16")
+    if d.get("prime_echeance_pct"):
+        ids.add("RMB-10")
 
     if d.get("barriere_rappel_par_date"):
         ids.add("LVL-05")
@@ -378,6 +391,17 @@ def resume_produit(d: dict) -> list:
             out.append(f"Les {_fr(d['coupons_garantis_nb'])} premiers coupons sont versés sans condition.")
         if d.get("barriere_coupon_pas_pts"):
             out.append(f"La barrière de coupon évolue de {_fr(d['barriere_coupon_pas_pts'])} points par palier.")
+        if d.get("coupon_unique_sortie_pct"):
+            out.append(f"Un coupon inconditionnel de {_fr(d['coupon_unique_sortie_pct'])} % est versé une seule fois à la sortie.")
+        if d.get("coupon_observe_depuis_ans"):
+            out.append(f"Le coupon conditionnel n'est observé qu'à partir de l'année {_fr(d['coupon_observe_depuis_ans'])}.")
+        if d.get("barriere_coupon_par_date"):
+            out.append(f"La barrière de coupon est constante puis baisse à partir de l'année {_fr(d['barriere_coupon_degressive_depuis_ans'])}.")
+        if d.get("prime_rappel_pct"):
+            out.append(f"Une prime de {_fr(d['prime_rappel_pct'])} % est versée au remboursement anticipé"
+                       + (" à la place du coupon." if d.get("prime_remplace_coupon") else " en plus du coupon."))
+        if d.get("prime_echeance_pct"):
+            out.append(f"Une prime de {_fr(d['prime_echeance_pct'])} % est versée à l'échéance si le niveau final est au-dessus de {_fr(d['prime_echeance_barriere_pct'])} %.")
 
     fam = d.get("famille_produit")
     if fam in NO_RECALL_FAMILIES:
