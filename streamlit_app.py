@@ -42,7 +42,7 @@ DAILY_SIMS = 10000
 PRIME_RISQUE = 0.05
 
 # Decrement en points : au-dela de ce taux annuel, la saisie est consideree comme une erreur
-MAX_DEC_RATE = 0.08
+MAX_DEC_RATE = 0.15      # un décrément de 1 point sur une action à 13 EUR coûte déjà environ 8 % par an
 
 
 # ==================================================================
@@ -440,6 +440,23 @@ def product_form(prefix: str, defaults: dict):
             keep(f"{prefix}_gon", False)
             keep(f"{prefix}_gbar_pct", 100.0)
 
+    # Particularites lues dans la brochure (coupon unique, coupon observe plus tard, barriere de coupon
+    # par date, primes). Aucune n'existe pour un produit saisi a la main.
+    x = ss.get(f"{prefix}_x") or {}
+    unit = (1.0 / spot) if (is_rate and spot > 0) else 0.01
+    c_sched = [(a_, p_ * unit) for a_, p_ in x["c_sched"]] if x.get("c_sched") else None
+    if x:
+        lines = []
+        if x.get("lump"): lines.append(f"coupon unique de {x['lump'] * 100:g} % versé à la sortie")
+        if x.get("first_obs"): lines.append(f"coupon observé à partir de l'année {x['first_obs']:g}")
+        if c_sched: lines.append(f"barrière de coupon par date ({len(c_sched)} paliers)")
+        if x.get("rec_bonus"): lines.append(f"prime de {x['rec_bonus'] * 100:g} % au remboursement anticipé"
+                                           + (" (remplace le coupon)" if x.get("bonus_repl") else ""))
+        if x.get("last_call"): lines.append(f"rappel possible jusqu'à l'année {x['last_call']:g} seulement")
+        if x.get("fb"): lines.append(f"prime de {x['fb'][0][1] * 100:g} % à l'échéance au-dessus de {x['fb'][0][0] * 100:g} %")
+        if lines:
+            st.caption("Particularités lues dans la brochure et appliquées au calcul : " + " ; ".join(lines) + ".")
+
     product = StructuredProduct(
         name=f"Produit {name}", maturity_years=float(maturity),
         underlying=Underlying(name, spec.get("ticker", ""), spot),
@@ -447,10 +464,16 @@ def product_form(prefix: str, defaults: dict):
         coupon=Coupon(crate_period, cbar, cmem, cnat,
                       annual_rate=(crate_annual if cnat == "accrued" else None),
                       barrier_step=(cbstep if cbev else 0.0), barrier_step_period=(cbper if cbev else 0.0),
-                      direction=direction, guaranteed_periods=gnb),
+                      direction=direction, guaranteed_periods=gnb,
+                      exit_lump=float(x.get("lump", 0.0)), first_obs_year=float(x.get("first_obs", 0.0)),
+                      barrier_schedule=c_sched),
         autocall=Autocall(True, abar, fcall, sd if usd else 0.0, sd_period if usd else 0.0,
-                          ([(a_, p_) for a_, p_ in schedule] if schedule else None), direction, target),
-        capital=CapitalProtection(kbar, True, gain_bar, part, part_cap, floor),
+                          ([(a_, p_) for a_, p_ in schedule] if schedule else None), direction, target,
+                          exit_bonus=float(x.get("rec_bonus", 0.0)),
+                          bonus_replaces_coupon=bool(x.get("bonus_repl", False)),
+                          last_call_year=x.get("last_call")),
+        capital=CapitalProtection(kbar, True, gain_bar, part, part_cap, floor,
+                                  final_bonus_tiers=(x.get("fb") or None)),
     )
     return product, spec, r, spot, name
 
