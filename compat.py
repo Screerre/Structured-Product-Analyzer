@@ -339,6 +339,9 @@ def resume_produit(d: dict) -> list:
         out.append(f"Décrément de {_fr(d['decrement_pct_par_an'])} % par an.")
     if (d.get("fixing_initial_nb") or 0) > 1:
         out.append(f"Niveau initial = moyenne de {_fr(d['fixing_initial_nb'])} relevés.")
+    if "REF-08" in (d.get("briques") or []):
+        out.append("Niveau de référence = plus bas (ou plus haut) de plusieurs relevés : "
+                   "saisis le niveau de référence réel, déjà fixé, comme niveau initial.")
     if (d.get("moyenne_obs_nb") or 0) > 1:
         fin = " (à la dernière date seulement)" if d.get("moyenne_obs_derniere_seulement") else " (à chaque date)"
         out.append(f"Niveau observé = moyenne de {_fr(d['moyenne_obs_nb'])} relevés sur "
@@ -391,8 +394,14 @@ def resume_produit(d: dict) -> list:
         if fc is not None:
             s += f" à partir de {_fr(fc)} an"
         if d.get("barriere_rappel_par_date"):
-            lig = " ; ".join(f"à partir de l'année {_fr(a)} : {_pct(p)}" for a, p in d["barriere_rappel_par_date"])
-            s += f", si le niveau est {cmp_} à la barrière ({lig})."
+            sch = d["barriere_rappel_par_date"]
+            if len(sch) > 6:
+                s += (f", si le niveau est {cmp_} à la barrière, qui évolue de {_pct(sch[0][1])} "
+                      f"(année {_fr(sch[0][0])}) à {_pct(sch[-1][1])} (à partir de l'année {_fr(sch[-1][0])}), "
+                      f"en {len(sch)} paliers.")
+            else:
+                lig = " ; ".join(f"à partir de l'année {_fr(a)} : {_pct(p)}" for a, p in sch)
+                s += f", si le niveau est {cmp_} à la barrière ({lig})."
         else:
             s += f", si le niveau est {cmp_} {_pct(d['barriere_rappel_pct'])}"
             if d.get("step_down") and d.get("step_down_pts") is not None:
