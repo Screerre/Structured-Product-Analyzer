@@ -57,6 +57,7 @@ Cles :
 - effet_memoire : true si les coupons non verses sont rattrapes ensuite, false si le coupon est conditionnel sans memoire, null sinon
 - barriere_rappel_pct : seuil de remboursement anticipe automatique (meme unite que barriere_coupon_pct)
 - premiere_constatation_rappel_ans : premiere date possible de rappel anticipe, en annees depuis la constatation initiale (ex. 1 ou 0.5)
+- derniere_constatation_rappel_ans : derniere date (en annees depuis la constatation initiale) a laquelle le rappel anticipe est possible, quand il s'arrete AVANT l'echeance (ex. rappel de l'annee 1 a l'annee 5 pour un produit de 10 ans = 5), null si le rappel est possible jusqu'a l'echeance
 - step_down : true si la barriere de rappel diminue regulierement au fil du temps, sinon false
 - step_down_pts : baisse de la barriere de rappel en points de pourcentage A CHAQUE PALIER, null s'il n'y a pas de step-down
 - step_down_periodicite : "mensuelle", "trimestrielle", "semestrielle" ou "annuelle", null si non precise
@@ -74,7 +75,7 @@ Cles :
 - decrement_points_par_an : prelevement annuel en POINTS d'indice (ex. "50 points"), recopie le nombre tel qu'ecrit. null si le decrement est en pourcentage ou s'il n'y en a pas
 - decrement_pct_par_an : prelevement annuel en POURCENTAGE du niveau de l'indice, null s'il n'y en a pas ou s'il est en points
 - agregation : "unique" (un seul sous-jacent), "worst_of" (la performance retenue est celle de la PIRE valeur du panier), "best_of" (la meilleure valeur) ou "moyenne" (moyenne des valeurs)
-- type_sous_jacent : "indice_actions", "action", "panier_pondere" (plusieurs valeurs ponderees formant un seul indice), "worst_of", "best_of", "taux" (TEC, CMS, Euribor, swap...) ou "autre"
+- type_sous_jacent : "indice_actions", "action", "panier_pondere" (plusieurs valeurs ponderees formant un seul indice), "worst_of", "best_of", "fonds" (part d'un fonds, valeur liquidative), "taux" (TEC, CMS, Euribor, swap...) ou "autre"
 - taux_reference : nom du taux de reference pour un produit de taux (ex. "CMS 10 ans", "TEC 10 ans"), null sinon
 - niveau_initial_taux_pct : niveau du taux de reference a l'emission s'il est imprime, null sinon. Ne le deduis jamais
 - sens_condition : "superieur" si la condition est « niveau superieur ou egal au seuil » (cas courant), "inferieur" si elle est « niveau inferieur ou egal au seuil » (nombreux produits de taux)
@@ -83,6 +84,14 @@ Cles :
 - moyenne_obs_nb : nombre de releves dont on fait la moyenne pour obtenir le niveau OBSERVE a une date de constatation, null s'il n'y a pas de moyenne
 - moyenne_obs_fenetre_ans : duree en annees de la fenetre de moyenne qui precede la date, null sinon
 - moyenne_obs_derniere_seulement : true si la moyenne ne s'applique qu'a la derniere date (fixing final moyenne), false si elle s'applique a chaque date, null sinon
+- coupon_unique_sortie_pct : coupon INCONDITIONNEL verse UNE SEULE FOIS a la sortie (rappel ou echeance), en % du nominal (ex. 6 pour « coupon inconditionnel de 6 % verse en une seule fois »). Ce n'est PAS un coupon annuel. null s'il n'existe pas
+- coupon_observe_depuis_ans : annee (depuis la constatation initiale) a partir de laquelle le coupon conditionnel est observe pour la premiere fois, quand les premieres periodes n'ont aucun coupon (ex. observation du trimestre 5 au trimestre 48 = 1.25), null si le coupon est observe des la premiere date
+- barriere_coupon_degressive_depuis_ans : annee a partir de laquelle la barriere de COUPON baisse (elle est constante avant), null si elle ne baisse pas ainsi. Utilise barriere_coupon_pas_pts et barriere_coupon_pas_periodicite pour le pas, barriere_coupon_plancher_pct pour le plancher
+- barriere_coupon_plancher_pct : niveau plancher de la barriere de coupon degressive, en %, null sinon
+- prime_rappel_pct : prime forfaitaire (en % du nominal) versee au remboursement anticipe en plus du capital, quelle que soit la date (ex. 2 pour « prime de 2 % »), null sinon. Ce n'est pas un gain par periode ecoulee
+- prime_remplace_coupon : true si cette prime est versee A LA PLACE du coupon de la date de sortie, false si elle s'y ajoute, null s'il n'y a pas de prime
+- prime_echeance_pct : prime forfaitaire (en %) versee a l'echeance si le niveau final est au-dessus de prime_echeance_barriere_pct, null sinon
+- prime_echeance_barriere_pct : seuil de niveau final (en % du niveau initial) au-dessus duquel la prime d'echeance est versee, null sinon
 - famille_produit : "autocall" (remboursement anticipe AUTOMATIQUE selon un niveau), "rappel_emetteur" (l'emetteur decide de rembourser, produit callable), "rappel_coupons_cible" (remboursement anticipe quand la somme des coupons atteint un objectif, type target), "reverse_convertible" (coupon fixe, pas de rappel, remboursement selon le niveau final), "capital_garanti" (pas de rappel) ou "autre"
 - barriere_continue : true si la barriere de perte en capital est surveillee en continu ou chaque jour, false si seulement a l'echeance, null sinon
 - coupons_garantis_nb : nombre de premieres periodes dont le coupon est verse sans aucune condition, null sinon
@@ -105,10 +114,12 @@ Ne signale PAS comme ecart : un champ null quand l'information est portee par un
 # Sentinelles : filet de securite deterministe, independant du modele de langage.
 # Un mecanisme qui change un montant et dont la brique manque BLOQUE le calcul (fail-closed).
 # ------------------------------------------------------------------
+AVG_INIT_LABEL = "Niveau initial calculé comme une moyenne de plusieurs relevés"
 SENTINELLES = [
     (r"coupon inconditionnel[^.]{0,260}(remboursement anticip|[ée]ch[ée]ance|sortie)", "CPN-13",
      "Coupon inconditionnel versé en une seule fois à la sortie"),
-    (r"plus bas des (trois|deux|quatre|cinq|\d+) (niveaux|cl[ôo]tures)|niveau de r[ée]f[ée]rence[^.]{0,80}plus bas", "REF-08",
+    (r"plus bas des (trois|deux|quatre|cinq|\d+) (niveaux|cl[ôo]tures)|niveau de r[ée]f[ée]rence[^.]{0,80}plus bas|"
+     r"(niveau|cours)[^.]{0,40}(de cl[ôo]ture )?(le )?plus (bas|haut)e? entre", "REF-08",
      "Niveau de référence égal au plus bas de plusieurs clôtures initiales"),
     (r"niveau le plus (haut|bas) (observ|enregistr|constat)|lookback", "REF-06",
      "Niveau de référence évoluant avec un plus haut ou un plus bas observé"),
@@ -116,7 +127,12 @@ SENTINELLES = [
      "Rappel au gré de l'émetteur"),
     (r"livraison physique|remise d.actions|livr[ée]s? en actions", "RMB-08",
      "Remboursement par livraison physique"),
-    (r"airbag", None, "Effet airbag"),
+    (r"(niveau|cours|fixing)[ -]?(moyen )?initial[^.]{0,140}moyenne|moyenne[^.]{0,140}(niveau|cours|fixing) initial|niveau moyen initial|"
+     r"(niveau|cours|fixing)[^.]{0,60}(correspond|d[ée]termin|[ée]gal|calcul)[^.]{0,80}moyenne[^.]{0,60}(cl[ôo]ture|hebdomadaire|jours? ouvr|relev|dates?)|"
+     r"moyenne[^.]{0,220}dates? d.?[^.]{0,25}(constatation|[ée]valuation|d[ée]termination)[^.]{0,12}initiale?",
+     None, AVG_INIT_LABEL),
+    (r"barri[eè]re d[ée]gressive de versement|d[ée]gressive de versement du coupon|barri[eè]re de (versement|paiement) (de|du) coupon[^.]{0,80}d[ée]gressi", "CPN-15",
+     "Barrière de coupon dégressive à partir d'une période donnée"),
     (r"effet de levier|cliquet", None, "Levier ou cliquet"),
 ]
 
@@ -138,14 +154,15 @@ def detect_sentinels(text: str):
 _PAYOFF_WORDS = re.compile(r"coupon|rembours|gain|prime|bonus|major[ée]|vers[ée]|capital|plafon|levier|"
                            r"participation|barri[eè]re|perte", re.I)
 _BENIN = re.compile(r"niveau absolu|\d+ ?h ?\d*|heure|francfort|d[ée]cal[ée]|post[ée]rieur|date de paiement|"
-                    r"jours? ouvr|fixing|source|publi", re.I)
+                    r"jours? ouvr|source|publi", re.I)
+_MOYENNE = re.compile(r"moyenne|moyenn[ée]|average|relev[ée]s? (hebdo|quotid|mensuel)", re.I)
 
 
 def split_autres(items):
     """(bénins, à promouvoir). Une phrase qui touche aux montants n'a pas le droit de rester « autre »."""
     benins, promus = [], []
     for s in items or []:
-        if _PAYOFF_WORDS.search(s) and not _BENIN.search(s):
+        if _MOYENNE.search(s) or (_PAYOFF_WORDS.search(s) and not _BENIN.search(s)):
             promus.append(s)
         else:
             benins.append(s)
@@ -370,6 +387,7 @@ def clean(raw: dict) -> dict:
         "effet_memoire": _bool(raw.get("effet_memoire")) if conditional else None,
         "barriere_rappel_pct": _num(raw.get("barriere_rappel_pct"), 0, 200),
         "premiere_constatation_rappel_ans": _num(raw.get("premiere_constatation_rappel_ans"), 0.0, 40),
+        "derniere_constatation_rappel_ans": _num(raw.get("derniere_constatation_rappel_ans"), 0.01, 40),
         "step_down": step_down,
         "step_down_pts": sd_pts,
         "step_down_periodicite": (_enum(raw.get("step_down_periodicite"), list(SD_PERIOD_MAP))
@@ -377,6 +395,14 @@ def clean(raw: dict) -> dict:
         "barriere_rappel_par_date": _pairs(raw.get("barriere_rappel_par_date")),
         "step_down_derniere_ans": _num(raw.get("step_down_derniere_ans"), 0.1, 40),
         "barriere_rappel_plancher_pct": _num(raw.get("barriere_rappel_plancher_pct"), 0, 200),
+        "coupon_unique_sortie_pct": _num(raw.get("coupon_unique_sortie_pct"), 0, 200) or None,
+        "coupon_observe_depuis_ans": _num(raw.get("coupon_observe_depuis_ans"), 0.01, 40),
+        "barriere_coupon_degressive_depuis_ans": _num(raw.get("barriere_coupon_degressive_depuis_ans"), 0.01, 40),
+        "barriere_coupon_plancher_pct": _num(raw.get("barriere_coupon_plancher_pct"), 0, 200),
+        "prime_rappel_pct": _num(raw.get("prime_rappel_pct"), 0, 200) or None,
+        "prime_remplace_coupon": _bool(raw.get("prime_remplace_coupon")),
+        "prime_echeance_pct": _num(raw.get("prime_echeance_pct"), 0, 200) or None,
+        "prime_echeance_barriere_pct": _num(raw.get("prime_echeance_barriere_pct"), 0, 300),
         "barriere_coupon_pas_pts": pas_cpn if pas_cpn else None,
         "barriere_coupon_pas_periodicite": per_cpn if pas_cpn else None,
         "protection_capital": protection,
@@ -413,10 +439,51 @@ def clean(raw: dict) -> dict:
     benins, promus = split_autres(d["autres_mecanismes"])
     d["autres_mecanismes"] = benins
     inconnus = list(d["mecanismes_non_reconnus"])
+    # Une moyenne initiale lue avec son nombre de relevés est executable (REF-02) ; sinon elle bloque
+    if (d.get("fixing_initial_nb") or 0) > 1:
+        s_libres = [x for x in s_libres if x != AVG_INIT_LABEL]
+        promus = [p for p in promus if not (_MOYENNE.search(p) and re.search(r"initial|fixing", p, re.I))]
+    # Une phrase deja couverte par un champ lu (coupon unique, prime) n'a plus a bloquer
+    def _couverte(ph):
+        if d.get("coupon_unique_sortie_pct") and re.search(r"inconditionnel|une seule fois|en une fois|forfaitaire", ph, re.I):
+            return True
+        if (d.get("prime_rappel_pct") or d.get("prime_echeance_pct")) and re.search(r"prime|bonus|en plus du capital|major", ph, re.I):
+            return True
+        if d.get("barriere_coupon_degressive_depuis_ans") and re.search(r"d[ée]gressi", ph, re.I):
+            return True
+        return False
+    promus = [p_ for p_ in promus if not _couverte(p_)]
     for ph in list(s_libres) + promus:
         if ph not in inconnus:
             inconnus.append(ph)
     d["mecanismes_non_reconnus"] = inconnus[:8]
+    # Mecanismes executables SEULEMENT si leur champ a ete lu : sinon la sentinelle bloque
+    manque = []
+    if "CPN-13" in d["briques"] and not d["coupon_unique_sortie_pct"]:
+        manque.append("Coupon inconditionnel unique à la sortie signalé par la brochure mais son montant n'a pas été lu")
+    if "CPN-14" in d["briques"] and not d["coupon_observe_depuis_ans"]:
+        manque.append("Coupon observé à partir d'une période donnée, date de début non lue")
+    if "CPN-15" in d["briques"] and not (d["barriere_coupon_degressive_depuis_ans"] and d["barriere_coupon_pas_pts"]
+                                          and d["barriere_coupon_pct"] is not None):
+        manque.append("Barrière de coupon dégressive signalée par la brochure mais ses paramètres n'ont pas été lus")
+    for ph in manque:
+        if ph not in d["mecanismes_non_reconnus"]:
+            d["mecanismes_non_reconnus"] = (d["mecanismes_non_reconnus"] + [ph])[:8]
+    d["briques"] = sorted(set(d["briques"]) | ({"CPN-13"} if d["coupon_unique_sortie_pct"] else set())
+                          | ({"CPN-14"} if d["coupon_observe_depuis_ans"] else set())
+                          | ({"CPN-16"} if d["prime_rappel_pct"] else set())
+                          | ({"RMB-10"} if d["prime_echeance_pct"] else set()))
+    if d["prime_echeance_pct"] and d["prime_echeance_barriere_pct"] is None:
+        d["mecanismes_non_reconnus"] = (d["mecanismes_non_reconnus"] + ["Prime à l'échéance : seuil non lu"])[:8]
+    # Barriere de coupon constante puis degressive : tableau date par date
+    if (d["barriere_coupon_degressive_depuis_ans"] and d["barriere_coupon_pas_pts"]
+            and d["barriere_coupon_pct"] is not None):
+        d["barriere_coupon_par_date"] = _build_coupon_schedule(d)
+        d["barriere_coupon_pas_pts"] = None          # remplace le pas lineaire depuis la date 0
+        d["barriere_coupon_pas_periodicite"] = None
+        d["briques"] = sorted(set(d["briques"]) | {"CPN-15"})
+    else:
+        d["barriere_coupon_par_date"] = None
     # Une moyenne d'un seul releve n'est pas une moyenne
     if (d["moyenne_obs_nb"] or 0) <= 1:
         d["moyenne_obs_nb"] = None
@@ -429,6 +496,27 @@ def clean(raw: dict) -> dict:
             and d["premiere_constatation_rappel_ans"] is not None):
         d["barriere_rappel_par_date"] = _build_schedule(d)
     return d
+
+
+def _build_coupon_schedule(d):
+    """Barriere de coupon : constante, puis baisse de `pas` a chaque periode a partir d'une date, jusqu'a un plancher."""
+    per = {"mensuelle": 1 / 12, "trimestrielle": 0.25, "semestrielle": 0.5, "annuelle": 1.0}.get(
+        d.get("barriere_coupon_pas_periodicite"), 0.25)
+    start = float(d["barriere_coupon_degressive_depuis_ans"])
+    pas = float(d["barriere_coupon_pas_pts"])
+    floor = d.get("barriere_coupon_plancher_pct")
+    mat = float(d.get("maturite_ans") or 40)
+    rows = [(0.0, float(d["barriere_coupon_pct"]))]
+    lvl, t = float(d["barriere_coupon_pct"]), start
+    while t <= mat + 1e-9 and len(rows) < 400:
+        lvl = lvl - pas
+        if floor is not None:
+            lvl = max(lvl, float(floor))
+        rows.append((round(t, 6), round(lvl, 6)))
+        if floor is not None and lvl <= float(floor) + 1e-9:
+            break
+        t += per
+    return rows
 
 
 def _build_schedule(d: dict):
@@ -616,6 +704,25 @@ def apply_to_state(prefix: str, d: dict):
     if gb is not None:
         ss[f"{prefix}_gbar_pct"] = float(gb)
 
+    # Particularites du contrat lues dans la brochure (CPN-13, CPN-14, CPN-15, CPN-16, RMB-10)
+    x = {}
+    if d.get("coupon_unique_sortie_pct"):
+        x["lump"] = float(d["coupon_unique_sortie_pct"]) / 100.0
+    if d.get("coupon_observe_depuis_ans"):
+        x["first_obs"] = float(d["coupon_observe_depuis_ans"])
+    if d.get("barriere_coupon_par_date"):
+        x["c_sched"] = [(float(a_), float(p_)) for a_, p_ in d["barriere_coupon_par_date"]]
+    if d.get("prime_rappel_pct"):
+        x["rec_bonus"] = float(d["prime_rappel_pct"]) / 100.0
+        x["bonus_repl"] = bool(d.get("prime_remplace_coupon"))
+    if d.get("prime_echeance_pct") and d.get("prime_echeance_barriere_pct") is not None:
+        x["fb"] = [(float(d["prime_echeance_barriere_pct"]) / 100.0, float(d["prime_echeance_pct"]) / 100.0)]
+        x["bonus_repl"] = bool(d.get("prime_remplace_coupon"))
+    if d.get("derniere_constatation_rappel_ans") and d.get("maturite_ans") and \
+            d["derniere_constatation_rappel_ans"] < d["maturite_ans"] - 1e-9:
+        x["last_call"] = float(d["derniere_constatation_rappel_ans"])
+    ss[f"{prefix}_x"] = x
+
     # Corrections du CGP : remises a zero a chaque nouvelle lecture
     ss[f"{prefix}_briques"] = list(d.get("briques") or [])
     ss[f"{prefix}_neutre"] = False
@@ -651,6 +758,13 @@ def _summary_rows(d: dict):
         ("participation_pct", "Participation à la hausse", "{:g} %"),
         ("plafond_participation_pct", "Plafond de la participation", "{:g} %"),
         ("barriere_gain_echeance_pct", "Barrière du gain à l'échéance", "{:g} %"),
+        ("derniere_constatation_rappel_ans", "Dernière date de rappel (année)", "{:g}"),
+        ("coupon_unique_sortie_pct", "Coupon unique versé à la sortie", "{:g} %"),
+        ("coupon_observe_depuis_ans", "Coupon observé à partir de l'année", "{:g}"),
+        ("barriere_coupon_degressive_depuis_ans", "Barrière de coupon dégressive à partir de l'année", "{:g}"),
+        ("barriere_coupon_plancher_pct", "Plancher de la barrière de coupon", "{:g} %"),
+        ("prime_rappel_pct", "Prime au remboursement anticipé", "{:g} %"),
+        ("prime_echeance_pct", "Prime à l'échéance", "{:g} %"),
         ("decrement_points_par_an", "Décrément", "{:g} points/an"),
         ("decrement_pct_par_an", "Décrément", "{:g} %/an"),
         ("fixing_initial_nb", "Relevés du niveau initial (moyenne)", "{:g}"),
